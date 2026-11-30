@@ -13,7 +13,7 @@ module module_eos
   private
 
   public :: eos_parse_type, eos_compute_chi_T, eos_compute_density, &
-            eos_compute_temperature, eos_compute_sound_speed
+            eos_compute_temperature, eos_compute_sound_speed, eos_compute_beta_thermal
 
 contains
 
@@ -60,7 +60,7 @@ contains
        rho_pos = max(1.0e-3_dp, rho)
        b_val = 0.0_dp
        if (present(b_nasg)) b_val = b_nasg
-       chi_T = (1.0_dp - rho_pos * b_val) / (rho_pos * p_tot)
+       chi_T = max(0.0_dp, 1.0_dp - rho_pos * b_val) / p_tot
     case default
        chi_T = 0.0_dp
     end select
@@ -101,13 +101,17 @@ contains
        if (present(gamma)) then
           if (gamma > 1.0_dp) gam = gamma
        end if
-       cv_val = 717.5_dp
-       if (present(cv)) then
-          if (cv > 0.0_dp) cv_val = cv
+       cv_val = 0.0_dp
+       if (present(cv)) cv_val = cv
+       if (cv_val > 0.0_dp) then
+          r_eff = (gam - 1.0_dp) * cv_val
+       else if (present(r_gas) .and. rgas > 0.0_dp) then
+          r_eff = rgas
+       else
+          r_eff = (gam - 1.0_dp) * 717.5_dp
        end if
-       r_eff = (gam - 1.0_dp) * cv_val
        T_pos = max(1.0_dp, T)
-       p_num = p + gam * pinf
+       p_num = p + pinf
        denom = r_eff * T_pos + bval * p_num
        if (denom > 1.0e-30_dp .and. p_num > 0.0_dp) then
           rho = p_num / denom
@@ -120,13 +124,53 @@ contains
   end function eos_compute_density
 
   !-----------------------------------------------------------------------------
+  ! Calcule la dilatabilite thermique EOS beta_EOS = (1/rho)*(drho/dT)_p [1/K]
+  !-----------------------------------------------------------------------------
+  pure function eos_compute_beta_thermal(eos_type, p, T, rho, gamma, cv, r_gas, p_inf) result(beta_th)
+    integer,  intent(in) :: eos_type
+    real(dp), intent(in) :: p, T, rho
+    real(dp), intent(in), optional :: gamma, cv, r_gas, p_inf
+    real(dp) :: beta_th
+    real(dp) :: T_pos, gam, cv_val, pinf, p_tot, rho_pos
+
+    select case (eos_type)
+    case (EOS_IDEAL_GAS)
+       T_pos = max(1.0_dp, T)
+       beta_th = -1.0_dp / T_pos
+    case (EOS_NASG)
+       gam = 1.4_dp
+       if (present(gamma)) then
+          if (gamma > 1.0_dp) gam = gamma
+       end if
+       cv_val = 717.5_dp
+       if (present(cv)) then
+          if (cv > 0.0_dp) then
+             cv_val = cv
+          else if (present(r_gas)) then
+             if (r_gas > 0.0_dp) cv_val = r_gas / (gam - 1.0_dp)
+          end if
+       else if (present(r_gas)) then
+          if (r_gas > 0.0_dp) cv_val = r_gas / (gam - 1.0_dp)
+       end if
+       pinf = 0.0_dp
+       if (present(p_inf)) pinf = p_inf
+       p_tot = max(1.0_dp, p + pinf)
+       rho_pos = max(1.0e-3_dp, rho)
+       beta_th = -rho_pos * (gam - 1.0_dp) * cv_val / p_tot
+    case default
+       beta_th = 0.0_dp
+    end select
+  end function eos_compute_beta_thermal
+
+  !-----------------------------------------------------------------------------
   ! Calcule la température à partir de l'énergie spécifique et vitesse [K]
   !-----------------------------------------------------------------------------
-  pure function eos_compute_temperature(eos_type, e, v_sq, gamma, r_gas) result(T)
+  pure function eos_compute_temperature(eos_type, e, v_sq, gamma, r_gas, cv, p_inf, b_nasg, q_nasg, rho) result(T)
     integer,  intent(in) :: eos_type
     real(dp), intent(in) :: e, v_sq, gamma, r_gas
+    real(dp), intent(in), optional :: cv, p_inf, b_nasg, q_nasg, rho
     real(dp) :: T
-    real(dp) :: u, gam, rgas
+    real(dp) :: u, gam, rgas, cv_val, pinf, bval, qval, covol, e_int
 
     if (eos_type == EOS_INCOMPRESSIBLE .or. eos_type == EOS_LINEAR) then
        T = 300.0_dp
@@ -138,18 +182,36 @@ contains
     rgas = 287.05_dp
     if (r_gas > 0.0_dp) rgas = r_gas
 
-    u = max(1.0_dp, e - 0.5_dp * v_sq)
+    e_int = e - 0.5_dp * v_sq
+    if (eos_type == EOS_NASG) then
+       cv_val = rgas / (gam - 1.0_dp)
+       if (present(cv)) then
+          if (cv > 0.0_dp) cv_val = cv
+       end if
+       pinf = 0.0_dp; if (present(p_inf)) pinf = p_inf
+       bval = 0.0_dp; if (present(b_nasg)) bval = b_nasg
+       qval = 0.0_dp; if (present(q_nasg)) qval = q_nasg
+       covol = 0.0_dp
+       if (present(rho)) then
+          if (rho > 1.0e-6_dp) covol = max(0.0_dp, 1.0_dp / rho - bval)
+       end if
+       T = max(1.0_dp, (e_int - qval - pinf * covol) / cv_val)
+       return
+    end if
+
+    u = max(1.0_dp, e_int)
     T = (gam - 1.0_dp) / rgas * u
   end function eos_compute_temperature
 
   !-----------------------------------------------------------------------------
   ! Calcule la vitesse du son c_s [m/s]
   !-----------------------------------------------------------------------------
-  pure function eos_compute_sound_speed(eos_type, rho, chi_T_param, p, T, gamma, r_gas) result(cs)
+  pure function eos_compute_sound_speed(eos_type, rho, chi_T_param, p, T, gamma, r_gas, p_inf, b_nasg) result(cs)
     integer,  intent(in) :: eos_type
     real(dp), intent(in) :: rho, chi_T_param, p, T, gamma, r_gas
+    real(dp), intent(in), optional :: p_inf, b_nasg
     real(dp) :: cs
-    real(dp) :: gam, rgas
+    real(dp) :: gam, rgas, pinf, bval, rho_pos, p_tot, denom
 
     select case (eos_type)
     case (EOS_INCOMPRESSIBLE)
@@ -166,6 +228,15 @@ contains
        rgas = 287.05_dp
        if (r_gas > 0.0_dp) rgas = r_gas
        cs = sqrt(gam * rgas * max(1.0_dp, T))
+    case (EOS_NASG)
+       gam = 1.4_dp
+       if (gamma > 1.0_dp) gam = gamma
+       pinf = 0.0_dp; if (present(p_inf)) pinf = p_inf
+       bval = 0.0_dp; if (present(b_nasg)) bval = b_nasg
+       rho_pos = max(1.0e-3_dp, rho)
+       p_tot = max(1.0_dp, p + pinf)
+       denom = max(1.0e-12_dp, rho_pos * max(1.0e-6_dp, 1.0_dp - bval * rho_pos))
+       cs = sqrt(gam * p_tot / denom)
     case default
        cs = 1500.0_dp
     end select

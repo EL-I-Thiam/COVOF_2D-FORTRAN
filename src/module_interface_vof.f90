@@ -476,18 +476,23 @@ contains
   end subroutine smooth_svof_helmholtz
 
   ! [Procédure/Module] subroutine update_physical_properties
-  subroutine update_physical_properties(fields, mesh, cfg)
+  subroutine update_physical_properties(fields, mesh, cfg, skip_rho_update)
     ! Déclaration de variable locale / paramètre de calcul
     type(flow_fields_t), intent(inout) :: fields
     ! Déclaration de variable locale / paramètre de calcul
     type(mesh_2d_t), intent(in) :: mesh
     ! Déclaration de variable locale / paramètre de calcul
     type(config_t), intent(in) :: cfg
+    logical, optional, intent(in) :: skip_rho_update
 
     ! Déclaration de variable locale / paramètre de calcul
     integer :: i, j, nx, ny
     ! Déclaration de variable locale / paramètre de calcul
     real(dp) :: c, y, z, mu_val, m_sw, m_se, m_nw, m_ne, chi1, chi2, rho1, rho2, c_node, denom
+    logical :: skip_rho
+
+    skip_rho = .false.
+    if (present(skip_rho_update)) skip_rho = skip_rho_update
 
     ! Affectation et calcul numérique
     nx = mesh%nx_local
@@ -496,12 +501,54 @@ contains
 
     ! Évaluation de la condition logique
     if (.not. cfg%enable_two_phase) then
-       ! Calcul de la masse volumique locale ou interpolée aux faces
-       fields%rho = cfg%rho1
-       ! Calcul de la masse volumique locale ou interpolée aux faces
-       fields%rho_u = cfg%rho1
-       ! Calcul de la masse volumique locale ou interpolée aux faces
-       fields%rho_v = cfg%rho1
+       if (.not. cfg%compressible) then
+          ! Calcul de la masse volumique locale ou interpolée aux faces
+          fields%rho = cfg%rho1
+          ! Calcul de la masse volumique locale ou interpolée aux faces
+          fields%rho_u = cfg%rho1
+          ! Calcul de la masse volumique locale ou interpolée aux faces
+          fields%rho_v = cfg%rho1
+       else
+          do j = 0, ny + 1
+             do i = 0, nx + 1
+                if (.not. skip_rho) then
+                   fields%rho(i, j) = eos_compute_density(cfg%eos1_type, cfg%rho1, cfg%chi_T1, fields%p(i, j), fields%T(i, j), &
+                                                          r_gas=cfg%r_gas1, p_inf=cfg%p_inf1, b_nasg=cfg%b_nasg1, &
+                                                          gamma=cfg%gamma1, cv=cfg%cv1)
+                end if
+                fields%chi_T(i, j) = eos_compute_chi_T(cfg%eos1_type, cfg%chi_T1, fields%p(i, j), fields%rho(i, j), &
+                                                       cfg%p_inf1, cfg%b_nasg1)
+             end do
+          end do
+          call exchange_halos_scalar(fields%rho, mesh)
+          call exchange_halos_scalar(fields%chi_T, mesh)
+          if (mesh%is_boundary_left) then
+             fields%rho(0, :) = fields%rho(1, :)
+             fields%chi_T(0, :) = fields%chi_T(1, :)
+          end if
+          if (mesh%is_boundary_right) then
+             fields%rho(nx+1, :) = fields%rho(nx, :)
+             fields%chi_T(nx+1, :) = fields%chi_T(nx, :)
+          end if
+          if (mesh%is_boundary_bottom) then
+             fields%rho(:, 0) = fields%rho(:, 1)
+             fields%chi_T(:, 0) = fields%chi_T(:, 1)
+          end if
+          if (mesh%is_boundary_top) then
+             fields%rho(:, ny+1) = fields%rho(:, ny)
+             fields%chi_T(:, ny+1) = fields%chi_T(:, ny)
+          end if
+          do j = 1, ny
+             do i = 1, nx + 1
+                fields%rho_u(i, j) = 0.5_dp * (fields%rho(i - 1, j) + fields%rho(i, j))
+             end do
+          end do
+          do j = 1, ny + 1
+             do i = 1, nx
+                fields%rho_v(i, j) = 0.5_dp * (fields%rho(i, j - 1) + fields%rho(i, j))
+             end do
+          end do
+       end if
        ! Évaluation de la condition logique
        if (cfg%viscosity_model == VISC_EXPONENTIAL) then
           ! Loi de viscosité exponentielle : mu(z) = mu0 * exp(a * (z/e)^2) avec z = y - e
@@ -551,26 +598,47 @@ contains
                                         r_gas=cfg%r_gas1, p_inf=cfg%p_inf1, b_nasg=cfg%b_nasg1, gamma=cfg%gamma1, cv=cfg%cv1)
              rho2 = eos_compute_density(cfg%eos2_type, cfg%rho2, cfg%chi_T2, fields%p(i, j), fields%T(i, j), &
                                         r_gas=cfg%r_gas2, p_inf=cfg%p_inf2, b_nasg=cfg%b_nasg2, gamma=cfg%gamma2, cv=cfg%cv2)
-             fields%rho(i, j) = c * rho1 + (1.0_dp - c) * rho2
-          end if
-          fields%mu(i, j)  = c * cfg%mu1  + (1.0_dp - c) * cfg%mu2
-
-          if (cfg%compressible) then
-             chi1 = eos_compute_chi_T(cfg%eos1_type, cfg%chi_T1, fields%p(i, j), cfg%rho1, cfg%p_inf1, cfg%b_nasg1)
-             chi2 = eos_compute_chi_T(cfg%eos2_type, cfg%chi_T2, fields%p(i, j), fields%rho(i, j), cfg%p_inf2, cfg%b_nasg2)
+             if (.not. skip_rho) then
+                fields%rho(i, j) = c * rho1 + (1.0_dp - c) * rho2
+             end if
+             chi1 = eos_compute_chi_T(cfg%eos1_type, cfg%chi_T1, fields%p(i, j), rho1, cfg%p_inf1, cfg%b_nasg1)
+             chi2 = eos_compute_chi_T(cfg%eos2_type, cfg%chi_T2, fields%p(i, j), rho2, cfg%p_inf2, cfg%b_nasg2)
              fields%chi_T(i, j) = c * chi1 + (1.0_dp - c) * chi2
           end if
+          fields%mu(i, j)  = c * cfg%mu1  + (1.0_dp - c) * cfg%mu2
        end do
     end do
 
+    call exchange_halos_scalar(fields%rho, mesh)
+    call exchange_halos_scalar(fields%mu, mesh)
+    if (cfg%compressible) call exchange_halos_scalar(fields%chi_T, mesh)
+
+    if (mesh%is_boundary_left) then
+       fields%mu(0, 0:ny+1)  = fields%mu(1, 0:ny+1)
+       fields%rho(0, 0:ny+1) = fields%rho(1, 0:ny+1)
+    end if
+    if (mesh%is_boundary_right) then
+       fields%mu(nx+1, 0:ny+1)  = fields%mu(nx, 0:ny+1)
+       fields%rho(nx+1, 0:ny+1) = fields%rho(nx, 0:ny+1)
+    end if
+    if (mesh%is_boundary_bottom) then
+       fields%mu(0:nx+1, 0)  = fields%mu(0:nx+1, 1)
+       fields%rho(0:nx+1, 0) = fields%rho(0:nx+1, 1)
+    end if
+    if (mesh%is_boundary_top) then
+       fields%mu(0:nx+1, ny+1)  = fields%mu(0:nx+1, ny)
+       fields%rho(0:nx+1, ny+1) = fields%rho(0:nx+1, ny)
+    end if
+
     ! Mise à jour de la composante de vitesse discrète sur face décalée MAC
-    fields%mu(0, 0)       = fields%mu(1, 1)
-    ! Mise à jour de la composante de vitesse discrète sur face décalée MAC
-    fields%mu(nx+1, 0)    = fields%mu(nx, 1)
-    ! Mise à jour de la composante de vitesse discrète sur face décalée MAC
-    fields%mu(0, ny+1)    = fields%mu(1, ny)
-    ! Mise à jour de la composante de vitesse discrète sur face décalée MAC
-    fields%mu(nx+1, ny+1) = fields%mu(nx, ny)
+    fields%mu(0, 0)        = fields%mu(1, 1)
+    fields%mu(nx+1, 0)     = fields%mu(nx, 1)
+    fields%mu(0, ny+1)     = fields%mu(1, ny)
+    fields%mu(nx+1, ny+1)  = fields%mu(nx, ny)
+    fields%rho(0, 0)       = fields%rho(1, 1)
+    fields%rho(nx+1, 0)    = fields%rho(nx, 1)
+    fields%rho(0, ny+1)    = fields%rho(1, ny)
+    fields%rho(nx+1, ny+1) = fields%rho(nx, ny)
 
     ! 2. Masse volumique sur les faces u
     do j = 1, ny
@@ -609,7 +677,11 @@ contains
              ! Affectation et calcul numérique
              m_ne = fields%mu(i, j)
              ! Calcul de la viscosité dynamique locale (harmonique aux nœuds)
-             fields%mu_node(i, j) = 4.0_dp / (1.0_dp / m_sw + 1.0_dp / m_se + 1.0_dp / m_nw + 1.0_dp / m_ne)
+             if (m_sw <= 1.0e-30_dp .or. m_se <= 1.0e-30_dp .or. m_nw <= 1.0e-30_dp .or. m_ne <= 1.0e-30_dp) then
+                fields%mu_node(i, j) = 0.25_dp * (m_sw + m_se + m_nw + m_ne)
+             else
+                fields%mu_node(i, j) = 4.0_dp / (1.0_dp / m_sw + 1.0_dp / m_se + 1.0_dp / m_nw + 1.0_dp / m_ne)
+             end if
           end if
        end do
     end do
@@ -811,7 +883,8 @@ contains
     if (cfg%enable_svof_smoothing) then
        call smooth_svof_helmholtz(fields, mesh, cfg)
     end if
-    call update_physical_properties(fields, mesh, cfg)
+    call update_physical_properties(fields, mesh, cfg, &
+         skip_rho_update=(cfg%compressible .and. cfg%enable_ssp_rk3_momentum))
     if (cfg%enable_diffusion_smoothing) then
        call vof_smooth_diffusion(fields, mesh, cfg)
     end if
@@ -1168,9 +1241,9 @@ contains
     integer :: i, j, nx, ny
     real(dp) :: dx, dy, cell_area, u_face, v_face, delta_x, delta_y
     real(dp) :: x_pos, y_pos, b_xmin, b_xmax, b_ymin, b_ymax
-    logical :: x_first
+    logical :: x_first, use_adv2
     type(interface_segment_t), allocatable :: segments(:, :)
-    real(dp), allocatable :: flux_vol(:, :), c_star(:, :), c_final(:, :), c_d(:, :)
+    real(dp), allocatable :: flux_vol(:, :), c_star(:, :), c_final(:, :), c_d(:, :), u_adv(:, :), v_adv(:, :)
 
     nx = mesh%nx_local
     ny = mesh%ny_local
@@ -1184,14 +1257,32 @@ contains
     allocate(c_star(0:nx+1, 0:ny+1))
     allocate(c_final(0:nx+1, 0:ny+1))
     allocate(c_d(0:nx+1, 0:ny+1))
+    allocate(u_adv(0:nx+1, 0:ny+1))
+    allocate(v_adv(0:nx+1, 0:ny+1))
 
-    ! Fonction indicatrice binaire de dilatation figée au temps n (Weymouth & Yue, JCP 2010, Eq. 14)
+    use_adv2 = (cfg%compressible .and. cfg%enable_ssp_rk3_momentum .and. fields%has_nm1 .and. &
+                allocated(fields%u_nm1) .and. allocated(fields%v_nm1))
+    if (use_adv2) then
+       u_adv = 1.5_dp * fields%u - 0.5_dp * fields%u_nm1
+       v_adv = 1.5_dp * fields%v - 0.5_dp * fields%v_nm1
+    else
+       u_adv = fields%u
+       v_adv = fields%v
+    end if
+
+    ! Fonction indicatrice de dilatation C_d figée au temps n :
+    ! - Incompressible : binaire (Weymouth & Yue, JCP 2010, Eq. 14)
+    ! - Compressible   : continue C^n (El Ouafa et al., Fluids 2024, Eq. 8)
     do j = 0, ny + 1
        do i = 0, nx + 1
-          if (fields%C(i, j) >= 0.5_dp) then
-             c_d(i, j) = 1.0_dp
+          if (cfg%compressible) then
+             c_d(i, j) = max(0.0_dp, min(1.0_dp, fields%C(i, j)))
           else
-             c_d(i, j) = 0.0_dp
+             if (fields%C(i, j) >= 0.5_dp) then
+                c_d(i, j) = 1.0_dp
+             else
+                c_d(i, j) = 0.0_dp
+             end if
           end if
        end do
     end do
@@ -1203,7 +1294,7 @@ contains
        flux_vol = 0.0_dp
        do j = 1, ny
           do i = 1, nx + 1
-             u_face = fields%u(i, j)
+             u_face = u_adv(i, j)
              delta_x = abs(u_face) * dt
              if (delta_x <= 1.0e-14_dp) cycle
              x_pos = x_face(mesh, i)
@@ -1222,7 +1313,7 @@ contains
        end do
        if (cfg%bc_left%btype == BC_PERIODIC .and. mesh%px == 1) then
           do j = 1, ny
-             if (fields%u(1, j) >= 0.0_dp) then
+             if (u_adv(1, j) >= 0.0_dp) then
                 flux_vol(1, j) = flux_vol(nx + 1, j)
              else
                 flux_vol(nx + 1, j) = flux_vol(1, j)
@@ -1234,7 +1325,7 @@ contains
        do j = 1, ny
           do i = 1, nx
              c_star(i, j) = fields%C(i, j) - (flux_vol(i + 1, j) - flux_vol(i, j)) / cell_area + &
-                            c_d(i, j) * (dt / dx) * (fields%u(i + 1, j) - fields%u(i, j))
+                            c_d(i, j) * (dt / dx) * (u_adv(i + 1, j) - u_adv(i, j))
           end do
        end do
        call exchange_halos_scalar(c_star, mesh)
@@ -1248,7 +1339,7 @@ contains
        flux_vol = 0.0_dp
        do j = 1, ny + 1
           do i = 1, nx
-             v_face = fields%v(i, j)
+             v_face = v_adv(i, j)
              delta_y = abs(v_face) * dt
              if (delta_y <= 1.0e-14_dp) cycle
              y_pos = y_face(mesh, j)
@@ -1267,7 +1358,7 @@ contains
        end do
        if (cfg%bc_bottom%btype == BC_PERIODIC .and. mesh%py == 1) then
           do i = 1, nx
-             if (fields%v(i, 1) >= 0.0_dp) then
+             if (v_adv(i, 1) >= 0.0_dp) then
                 flux_vol(i, 1) = flux_vol(i, ny + 1)
              else
                 flux_vol(i, ny + 1) = flux_vol(i, 1)
@@ -1279,7 +1370,7 @@ contains
        do j = 1, ny
           do i = 1, nx
              c_final(i, j) = c_star(i, j) - (flux_vol(i, j + 1) - flux_vol(i, j)) / cell_area + &
-                             c_d(i, j) * (dt / dy) * (fields%v(i, j + 1) - fields%v(i, j))
+                             c_d(i, j) * (dt / dy) * (v_adv(i, j + 1) - v_adv(i, j))
              c_final(i, j) = max(0.0_dp, min(1.0_dp, c_final(i, j)))
           end do
        end do
@@ -1290,7 +1381,7 @@ contains
        flux_vol = 0.0_dp
        do j = 1, ny + 1
           do i = 1, nx
-             v_face = fields%v(i, j)
+             v_face = v_adv(i, j)
              delta_y = abs(v_face) * dt
              if (delta_y <= 1.0e-14_dp) cycle
              y_pos = y_face(mesh, j)
@@ -1309,7 +1400,7 @@ contains
        end do
        if (cfg%bc_bottom%btype == BC_PERIODIC .and. mesh%py == 1) then
           do i = 1, nx
-             if (fields%v(i, 1) >= 0.0_dp) then
+             if (v_adv(i, 1) >= 0.0_dp) then
                 flux_vol(i, 1) = flux_vol(i, ny + 1)
              else
                 flux_vol(i, ny + 1) = flux_vol(i, 1)
@@ -1321,7 +1412,7 @@ contains
        do j = 1, ny
           do i = 1, nx
              c_star(i, j) = fields%C(i, j) - (flux_vol(i, j + 1) - flux_vol(i, j)) / cell_area + &
-                            c_d(i, j) * (dt / dy) * (fields%v(i, j + 1) - fields%v(i, j))
+                            c_d(i, j) * (dt / dy) * (v_adv(i, j + 1) - v_adv(i, j))
           end do
        end do
        call exchange_halos_scalar(c_star, mesh)
@@ -1335,7 +1426,7 @@ contains
        flux_vol = 0.0_dp
        do j = 1, ny
           do i = 1, nx + 1
-             u_face = fields%u(i, j)
+             u_face = u_adv(i, j)
              delta_x = abs(u_face) * dt
              if (delta_x <= 1.0e-14_dp) cycle
              x_pos = x_face(mesh, i)
@@ -1354,7 +1445,7 @@ contains
        end do
        if (cfg%bc_left%btype == BC_PERIODIC .and. mesh%px == 1) then
           do j = 1, ny
-             if (fields%u(1, j) >= 0.0_dp) then
+             if (u_adv(1, j) >= 0.0_dp) then
                 flux_vol(1, j) = flux_vol(nx + 1, j)
              else
                 flux_vol(nx + 1, j) = flux_vol(1, j)
@@ -1366,14 +1457,14 @@ contains
        do j = 1, ny
           do i = 1, nx
              c_final(i, j) = c_star(i, j) - (flux_vol(i + 1, j) - flux_vol(i, j)) / cell_area + &
-                             c_d(i, j) * (dt / dx) * (fields%u(i + 1, j) - fields%u(i, j))
+                             c_d(i, j) * (dt / dx) * (u_adv(i + 1, j) - u_adv(i, j))
              c_final(i, j) = max(0.0_dp, min(1.0_dp, c_final(i, j)))
           end do
        end do
     end if
 
     fields%C = c_final
-    deallocate(segments, flux_vol, c_star, c_final, c_d)
+    deallocate(segments, flux_vol, c_star, c_final, c_d, u_adv, v_adv)
   end subroutine advect_vof_weymouth_yue
 
   ! [Procédure/Module] subroutine vof_init

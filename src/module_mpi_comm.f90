@@ -157,9 +157,7 @@ contains
     ! Déclaration de variable locale / paramètre de calcul
     real(dp), allocatable :: sv_b(:), rv_b(:), sv_t(:), rv_t(:)
 
-    ! Affectation et calcul numérique
-    if (mesh%size <= 1) return
-
+    ! Échange des halos (incluant la périodicité auto-bouclée si mesh%size == 1)
     ! Affectation et calcul numérique
     nx = mesh%nx_local
     ! Affectation et calcul numérique
@@ -518,7 +516,12 @@ contains
     end if
 
     ! Raccordement des vitesses fantômes aux coins physiques pour l'interpolation CVI
+    ! et extrapolation Neumann homogène de la pression aux bords physiques
     if (.not. homogeneous) then
+       if (mesh%neighbor_west  == MPI_PROC_NULL .and. cfg%bc_left%btype   /= BC_PERIODIC) fields%p(0, 1:ny)    = fields%p(1, 1:ny)
+       if (mesh%neighbor_east  == MPI_PROC_NULL .and. cfg%bc_right%btype  /= BC_PERIODIC) fields%p(nx+1, 1:ny) = fields%p(nx, 1:ny)
+       if (mesh%neighbor_south == MPI_PROC_NULL .and. cfg%bc_bottom%btype /= BC_PERIODIC) fields%p(1:nx, 0)    = fields%p(1:nx, 1)
+       if (mesh%neighbor_north == MPI_PROC_NULL .and. cfg%bc_top%btype    /= BC_PERIODIC) fields%p(1:nx, ny+1) = fields%p(1:nx, ny)
        if (mesh%neighbor_east == MPI_PROC_NULL .and. cfg%bc_right%btype /= BC_PERIODIC) then
           if (mesh%neighbor_south == MPI_PROC_NULL .and. cfg%bc_bottom%btype /= BC_PERIODIC) then
              fields%u(nx+1, 0) = fields%u(nx+1, 1)

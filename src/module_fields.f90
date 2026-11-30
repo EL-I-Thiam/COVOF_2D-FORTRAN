@@ -57,6 +57,7 @@ module module_fields
      real(dp), allocatable :: chi_T(:, :)     ! Compressibilité isotherme au centre des mailles [1/Pa]
      real(dp), allocatable :: p_old(:, :)     ! Pression au pas précédent p^n [Pa]
      real(dp), allocatable :: T_old(:, :)     ! Température au pas précédent T^n [K]
+     real(dp), allocatable :: T_nm1(:, :)     ! Température au pas n-1 [K]
      real(dp), allocatable :: u_old(:, :)     ! Vitesse axiale au pas précédent
      real(dp), allocatable :: v_old(:, :)     ! Vitesse transversale au pas précédent
      real(dp), allocatable :: u_nm1(:, :)     ! Vitesse axiale au pas n-1 (Gear / AB2)
@@ -145,6 +146,7 @@ contains
     allocate(fields%chi_T(0:nx+1, 0:ny+1))
     allocate(fields%p_old(0:nx+1, 0:ny+1))
     allocate(fields%T_old(0:nx+1, 0:ny+1))
+    allocate(fields%T_nm1(0:nx+1, 0:ny+1))
     allocate(fields%u_old(0:nx+1, 0:ny+1))
     allocate(fields%v_old(0:nx+1, 0:ny+1))
     allocate(fields%u_nm1(0:nx+1, 0:ny+1))
@@ -198,6 +200,7 @@ contains
     if (allocated(fields%chi_T))      deallocate(fields%chi_T)
     if (allocated(fields%p_old))      deallocate(fields%p_old)
     if (allocated(fields%T_old))      deallocate(fields%T_old)
+    if (allocated(fields%T_nm1))      deallocate(fields%T_nm1)
     if (allocated(fields%u_old))      deallocate(fields%u_old)
     if (allocated(fields%v_old))      deallocate(fields%v_old)
     if (allocated(fields%u_nm1))      deallocate(fields%u_nm1)
@@ -253,6 +256,7 @@ contains
     fields%chi_T        = 0.0_dp
     fields%p_old        = 0.0_dp
     fields%T_old        = 300.0_dp
+    if (allocated(fields%T_nm1))     fields%T_nm1     = 300.0_dp
     fields%u_old        = 0.0_dp
     fields%v_old        = 0.0_dp
     if (allocated(fields%u_nm1))     fields%u_nm1     = 0.0_dp

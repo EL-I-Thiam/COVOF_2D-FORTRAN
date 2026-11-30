@@ -16,7 +16,7 @@ module module_navier_stokes
   use module_mesh
   use module_fields
   use module_mpi_comm
-  use module_eos, only: eos_compute_temperature
+  use module_eos, only: eos_compute_temperature, eos_compute_beta_thermal
   implicit none
   private
 
@@ -425,10 +425,13 @@ contains
     real(dp) :: v_nm1_N, v_nm1_S, u_nm1_E, u_nm1_W
     ! Déclaration de variable locale / paramètre de calcul
     real(dp) :: div_val, diag_p_term
-    real(dp) :: chi, u_c, v_c, dp_dx, dp_dy
+    real(dp) :: chi, u_c, v_c, dp_dx, dp_dy, dT_dx, dT_dy, beta_th, b1, b2, c_frac
     ! Déclaration de variable locale / paramètre de calcul
-    logical  :: is_wall_bot, is_wall_top, in_obs, is_solid_obs, has_ee, has_ww, has_nn, has_ss
+    logical  :: is_wall_bot, is_wall_top, in_obs, is_solid_obs, has_ee, has_ww, has_nn, has_ss, use_conv, use_gear
     real(dp) :: phi_E, phi_W, phi_N, phi_S, q_ee, q_ww, q_nn, q_ss
+
+    use_conv = cfg%enable_convection .and. (.not. (cfg%compressible .and. cfg%enable_ssp_rk3_momentum))
+    use_gear = (.not. cfg%enable_ssp_rk3_momentum) .and. (cfg%time_scheme == TIME_SCHEME_GEAR) .and. fields_old%has_nm1
 
     ! Calcul de la métrique spatiale élémentaire
     dx = mesh%dx
@@ -478,11 +481,7 @@ contains
         dof = (j - 1) * u_nx + i
         ! Calcul de la masse volumique locale ou interpolée aux faces
         rho_u = fields_old%rho_u(i, j)
-        if (cfg%time_scheme == TIME_SCHEME_GEAR .and. fields_old%has_nm1) then
-           alpha_time = 1.5_dp
-        else
-           alpha_time = 1.0_dp
-        end if
+        alpha_time = merge(1.5_dp, 1.0_dp, use_gear)
         ! Affectation et calcul numérique
         diag_bc = (alpha_time * rho_u / dt) * dvol
 
@@ -526,7 +525,7 @@ contains
         val = (alpha_time * rho_u / dt) * tf%u(i, j) * dvol
 
         ! Terme convectif semi-implicite F_uu (forme advective non-conservative a densite harmonique)
-        if (cfg%enable_convection) then
+        if (use_conv) then
           call compute_u_conv_fluxes(mesh, cfg, fields_old, i, j, dx, dy, conv_E, conv_W, conv_N, conv_S)
 
           has_ee = (i + 2 <= mesh%nx_local + 1)
@@ -557,7 +556,7 @@ contains
           end if
         end if
 
-        ! Termes visqueux implicites d'ordre 2
+        ! Termes visqueux implicites d'ordre 2 (- 2/3*mu*div(u) si compressible)
         mu_cell_E = fields_old%mu(i, j)
         ! Calcul de la viscosité dynamique locale (harmonique aux nœuds)
         mu_cell_W = fields_old%mu(i - 1, j)
@@ -565,6 +564,10 @@ contains
         diff_elong_E = 2.0_dp * mu_cell_E * (tf%u(i + 1, j) - tf%u(i, j)) / dx * dy
         ! Affectation et calcul numérique
         diff_elong_W = 2.0_dp * mu_cell_W * (tf%u(i, j) - tf%u(i - 1, j)) / dx * dy
+        if (cfg%compressible) then
+           diff_elong_E = diff_elong_E - (2.0_dp / 3.0_dp) * mu_cell_E * div_cell(i, j) * dy
+           diff_elong_W = diff_elong_W - (2.0_dp / 3.0_dp) * mu_cell_W * div_cell(i - 1, j) * dy
+        end if
         ! Affectation et calcul numérique
         val = val - (diff_elong_E - diff_elong_W)
 
@@ -628,11 +631,7 @@ contains
         dof = v_offset + (j - 1) * mesh%nx_local + i
         ! Calcul de la masse volumique locale ou interpolée aux faces
         rho_v = fields_old%rho_v(i, j)
-        if (cfg%time_scheme == TIME_SCHEME_GEAR .and. fields_old%has_nm1) then
-           alpha_time = 1.5_dp
-        else
-           alpha_time = 1.0_dp
-        end if
+        alpha_time = merge(1.5_dp, 1.0_dp, use_gear)
         ! Affectation et calcul numérique
         diag_bc = (alpha_time * rho_v / dt) * dvol
 
@@ -659,7 +658,7 @@ contains
         val = (alpha_time * rho_v / dt) * tf%v(i, j) * dvol
 
         ! Évaluation de la condition logique
-        if (cfg%enable_convection) then
+        if (use_conv) then
           call compute_v_conv_fluxes(mesh, cfg, fields_old, i, j, dx, dy, conv_E, conv_W, conv_N, conv_S)
 
           has_ee = (i + 2 <= mesh%nx_local + 1)
@@ -698,6 +697,10 @@ contains
         diff_elong_N = 2.0_dp * mu_cell_N * (tf%v(i, j + 1) - tf%v(i, j)) / dy * dx
         ! Affectation et calcul numérique
         diff_elong_S = 2.0_dp * mu_cell_S * (tf%v(i, j) - tf%v(i, j - 1)) / dy * dx
+        if (cfg%compressible) then
+           diff_elong_N = diff_elong_N - (2.0_dp / 3.0_dp) * mu_cell_N * div_cell(i, j) * dx
+           diff_elong_S = diff_elong_S - (2.0_dp / 3.0_dp) * mu_cell_S * div_cell(i, j - 1) * dx
+        end if
         ! Affectation et calcul numérique
         val = val - (diff_elong_N - diff_elong_S)
 
@@ -769,7 +772,26 @@ contains
              div_val = div_cell(i, j) * dvol
              if (cfg%compressible) then
                 chi = fields_old%chi_T(i, j)
-                div_val = div_val + (chi / dt) * tf%p(i, j) * dvol
+                dp_dx = (fields_old%p(i + 1, j) - fields_old%p(i - 1, j)) / (2.0_dp * dx)
+                dp_dy = (fields_old%p(i, j + 1) - fields_old%p(i, j - 1)) / (2.0_dp * dy)
+                u_c = 0.5_dp * (tf%u(i, j) + tf%u(i + 1, j))
+                v_c = 0.5_dp * (tf%v(i, j) + tf%v(i, j + 1))
+                div_val = div_val + (chi / dt) * tf%p(i, j) * dvol + chi * (u_c * dp_dx + v_c * dp_dy) * dvol
+                if (cfg%enable_energy) then
+                   c_frac = merge(max(0.0_dp, min(1.0_dp, fields_old%C(i, j))), 1.0_dp, cfg%enable_two_phase)
+                   b1 = eos_compute_beta_thermal(cfg%eos1_type, fields_old%p(i, j), fields_old%T(i, j), fields_old%rho(i, j), &
+                                                 cfg%gamma1, cfg%cv1, cfg%r_gas1, cfg%p_inf1)
+                   if (cfg%enable_two_phase) then
+                      b2 = eos_compute_beta_thermal(cfg%eos2_type, fields_old%p(i, j), fields_old%T(i, j), fields_old%rho(i, j), &
+                                                    cfg%gamma2, cfg%cv2, cfg%r_gas2, cfg%p_inf2)
+                   else
+                      b2 = b1
+                   end if
+                   beta_th = c_frac * b1 + (1.0_dp - c_frac) * b2
+                   dT_dx = (fields_old%T(i + 1, j) - fields_old%T(i - 1, j)) / (2.0_dp * dx)
+                   dT_dy = (fields_old%T(i, j + 1) - fields_old%T(i, j - 1)) / (2.0_dp * dy)
+                   div_val = div_val + beta_th * (u_c * dT_dx + v_c * dT_dy) * dvol
+                end if
              end if
           end if
 
@@ -807,6 +829,9 @@ contains
     real(dp) :: alpha_time, u_inertial, v_inertial, u_face, v_face, du_dx, du_dy, dv_dx, dv_dy
     ! Déclaration des variables pour l'injecteur JET_INLET (Cas 3.3 Fluids 2021)
     real(dp) :: xc_jet, half_w_jet
+    logical  :: use_conv, use_gear, use_caal_comp
+    real(dp) :: chi, r_eff, uc, vc, dp_dx, dp_dy, dT_dx, dT_dy, beta_th, b1, b2, c_frac, s_val, T_prev
+    real(dp), allocatable :: s_caal(:, :)
 
     ! Calcul de la métrique spatiale élémentaire
     dx = mesh%dx
@@ -814,6 +839,55 @@ contains
     dy = mesh%dy
     ! Affectation et calcul numérique
     dvol = dx * dy
+
+    use_conv = cfg%enable_convection .and. (.not. (cfg%compressible .and. cfg%enable_ssp_rk3_momentum))
+    use_gear = (.not. cfg%enable_ssp_rk3_momentum) .and. (cfg%time_scheme == TIME_SCHEME_GEAR) .and. fields%has_nm1
+    alpha_time = merge(1.5_dp, 1.0_dp, use_gear)
+    use_caal_comp = (cfg%solver_type == SOLVER_CAAL .or. &
+                     (cfg%compressible .and. (cfg%solver_type == SOLVER_AUGMENTED_LAGRANGIAN .or. &
+                                              cfg%solver_type == SOLVER_CAAL))) .and. (dt > 1.0e-30_dp)
+
+    if (use_caal_comp) then
+       allocate(s_caal(0:mesh%nx_local+1, 0:mesh%ny_local+1))
+       s_caal = 0.0_dp
+       do j = 1, mesh%ny_local
+          do i = 1, mesh%nx_local
+             chi = fields%chi_T(i, j)
+             if (cfg%adaptative_al .and. allocated(fields%r_aal)) then
+                r_eff = fields%r_aal(i, j)
+             else
+                r_eff = cfg%r_al
+             end if
+             uc = 0.5_dp * (fields%u(i, j) + fields%u(i + 1, j))
+             vc = 0.5_dp * (fields%v(i, j) + fields%v(i, j + 1))
+             dp_dx = (fields%p_old(i + 1, j) - fields%p_old(i - 1, j)) / (2.0_dp * dx)
+             dp_dy = (fields%p_old(i, j + 1) - fields%p_old(i, j - 1)) / (2.0_dp * dy)
+             s_val = (chi / dt) * (fields%p(i, j) - fields%p_old(i, j)) + chi * (uc * dp_dx + vc * dp_dy)
+             if (cfg%enable_energy) then
+                c_frac = merge(max(0.0_dp, min(1.0_dp, fields%C(i, j))), 1.0_dp, cfg%enable_two_phase)
+                b1 = eos_compute_beta_thermal(cfg%eos1_type, fields%p_old(i, j), fields%T(i, j), fields%rho(i, j), &
+                                              cfg%gamma1, cfg%cv1, cfg%r_gas1, cfg%p_inf1)
+                if (cfg%enable_two_phase) then
+                   b2 = eos_compute_beta_thermal(cfg%eos2_type, fields%p_old(i, j), fields%T(i, j), fields%rho(i, j), &
+                                                 cfg%gamma2, cfg%cv2, cfg%r_gas2, cfg%p_inf2)
+                else
+                   b2 = b1
+                end if
+                beta_th = c_frac * b1 + (1.0_dp - c_frac) * b2
+                T_prev = fields%T_nm1(i, j)
+                dT_dx = (fields%T(i + 1, j) - fields%T(i - 1, j)) / (2.0_dp * dx)
+                dT_dy = (fields%T(i, j + 1) - fields%T(i, j - 1)) / (2.0_dp * dy)
+                s_val = s_val + beta_th * ((fields%T(i, j) - T_prev) / dt + uc * dT_dx + vc * dT_dy)
+             end if
+             s_caal(i, j) = r_eff * s_val
+          end do
+       end do
+       call sync_cell_scalar(mesh, s_caal)
+       if (mesh%is_boundary_left)   s_caal(0, 0:mesh%ny_local+1)               = s_caal(1, 0:mesh%ny_local+1)
+       if (mesh%is_boundary_right)  s_caal(mesh%nx_local+1, 0:mesh%ny_local+1) = s_caal(mesh%nx_local, 0:mesh%ny_local+1)
+       if (mesh%is_boundary_bottom) s_caal(0:mesh%nx_local+1, 0)               = s_caal(0:mesh%nx_local+1, 1)
+       if (mesh%is_boundary_top)    s_caal(0:mesh%nx_local+1, mesh%ny_local+1) = s_caal(0:mesh%nx_local+1, mesh%ny_local)
+    end if
 
     ! Affectation et calcul numérique
     u_nx = mesh%nx_local
@@ -838,11 +912,6 @@ contains
         dof = (j - 1) * u_nx + i
         ! Calcul de la masse volumique locale ou interpolée aux faces
         rho_u = fields%rho_u(i, j)
-        if (cfg%time_scheme == TIME_SCHEME_GEAR .and. fields%has_nm1) then
-           alpha_time = 1.5_dp
-        else
-           alpha_time = 1.0_dp
-        end if
         ! Affectation et calcul numérique
         diag_bc = (alpha_time * rho_u / dt) * dvol
 
@@ -893,7 +962,7 @@ contains
         end if
 
         ! Affectation et calcul numérique
-        if (cfg%time_scheme == TIME_SCHEME_GEAR .and. fields%has_nm1) then
+        if (use_gear) then
           u_inertial = rho_u * (2.0_dp * fields%u_old(i, j) - 0.5_dp * fields%u_nm1(i, j))
           val = (u_inertial / dt) * dvol
         else if (cfg%enable_ssp_rk3_momentum .and. allocated(fields%rhou_star)) then
@@ -906,7 +975,7 @@ contains
         ! Affectation et calcul numérique
         val = val + fields%fx_sigma(i, j) * dvol
 
-        if (cfg%convective_linearization == CONV_LIN_NEWTON) then
+        if (use_conv .and. cfg%convective_linearization == CONV_LIN_NEWTON) then
           du_dx = (fields%u(i + 1, j) - fields%u(i - 1, j)) / (2.0_dp * dx)
           du_dy = (fields%u(i, j + 1) - fields%u(i, j - 1)) / (2.0_dp * dy)
           v_face = 0.25_dp * (fields%v(i - 1, j) + fields%v(i, j) + fields%v(i - 1, j + 1) + fields%v(i, j + 1))
@@ -921,6 +990,9 @@ contains
           grad_p = (fields%p(i, j) - fields%p(i - 1, j)) * dy
           ! Affectation et calcul numérique
           val = val - grad_p
+          if (use_caal_comp) then
+            val = val + (s_caal(i, j) - s_caal(i - 1, j)) * dy
+          end if
         end if
 
         ! Évaluation de la condition logique (cohérente avec l'extrapolation quadratique 3 points dans module_mpi_comm)
@@ -961,11 +1033,6 @@ contains
         dof = v_offset + (j - 1) * mesh%nx_local + i
         ! Calcul de la masse volumique locale ou interpolée aux faces
         rho_v = fields%rho_v(i, j)
-        if (cfg%time_scheme == TIME_SCHEME_GEAR .and. fields%has_nm1) then
-           alpha_time = 1.5_dp
-        else
-           alpha_time = 1.0_dp
-        end if
         ! Affectation et calcul numérique
         diag_bc = (alpha_time * rho_v / dt) * dvol
 
@@ -1019,7 +1086,7 @@ contains
         end if
 
         ! Affectation et calcul numérique
-        if (cfg%time_scheme == TIME_SCHEME_GEAR .and. fields%has_nm1) then
+        if (use_gear) then
           v_inertial = rho_v * (2.0_dp * fields%v_old(i, j) - 0.5_dp * fields%v_nm1(i, j))
           val = (v_inertial / dt) * dvol
         else if (cfg%enable_ssp_rk3_momentum .and. allocated(fields%rhov_star)) then
@@ -1030,8 +1097,8 @@ contains
         ! Affectation et calcul numérique
         val = val + rho_v * cfg%gy * dvol
 
-        ! Évaluation de la condition logique
-        if (cfg%enable_energy) then
+        ! Poussée d'Archimède Boussinesq (incompressible uniquement ; déjà incluse via rho(p,T) en compressible)
+        if (cfg%enable_energy .and. .not. cfg%compressible) then
           ! Affectation et calcul numérique
           T_v = 0.5_dp * (fields%T(i, j) + fields%T(i, j - 1))
           ! Affectation et calcul numérique
@@ -1041,7 +1108,7 @@ contains
         ! Affectation et calcul numérique
         val = val + fields%fy_sigma(i, j) * dvol
 
-        if (cfg%convective_linearization == CONV_LIN_NEWTON) then
+        if (use_conv .and. cfg%convective_linearization == CONV_LIN_NEWTON) then
           dv_dx = (fields%v(i + 1, j) - fields%v(i - 1, j)) / (2.0_dp * dx)
           dv_dy = (fields%v(i, j + 1) - fields%v(i, j - 1)) / (2.0_dp * dy)
           u_face = 0.25_dp * (fields%u(i, j - 1) + fields%u(i + 1, j - 1) + fields%u(i, j) + fields%u(i + 1, j))
@@ -1056,6 +1123,9 @@ contains
           grad_p = (fields%p(i, j) - fields%p(i, j - 1)) * dx
           ! Affectation et calcul numérique
           val = val - grad_p
+          if (use_caal_comp) then
+            val = val + (s_caal(i, j) - s_caal(i, j - 1)) * dx
+          end if
         end if
 
         ! Évaluation de la condition logique
@@ -1092,12 +1162,27 @@ contains
           dof = p_offset + (j - 1) * mesh%nx_local + i
           if (cfg%compressible) then
              rhs(dof) = (fields%chi_T(i, j) / dt) * fields%p(i, j) * dvol
+             if (cfg%enable_energy) then
+                c_frac = merge(max(0.0_dp, min(1.0_dp, fields%C(i, j))), 1.0_dp, cfg%enable_two_phase)
+                b1 = eos_compute_beta_thermal(cfg%eos1_type, fields%p(i, j), fields%T(i, j), fields%rho(i, j), &
+                                              cfg%gamma1, cfg%cv1, cfg%r_gas1, cfg%p_inf1)
+                if (cfg%enable_two_phase) then
+                   b2 = eos_compute_beta_thermal(cfg%eos2_type, fields%p(i, j), fields%T(i, j), fields%rho(i, j), &
+                                                 cfg%gamma2, cfg%cv2, cfg%r_gas2, cfg%p_inf2)
+                else
+                   b2 = b1
+                end if
+                beta_th = c_frac * b1 + (1.0_dp - c_frac) * b2
+                T_prev = fields%T_nm1(i, j)
+                rhs(dof) = rhs(dof) - beta_th * ((fields%T(i, j) - T_prev) / dt) * dvol
+             end if
           else
              rhs(dof) = 0.0_dp
           end if
         end do
       end do
     end if
+    if (allocated(s_caal)) deallocate(s_caal)
   end subroutine ns_assemble_rhs
 
   !-----------------------------------------------------------------------------
@@ -1148,7 +1233,7 @@ contains
     t0 = merge(cfg%t0_ref, dt, cfg%t0_ref > 0.0_dp)
     g_norm = sqrt(cfg%gx**2 + cfg%gy**2)
     sigma_val = merge(cfg%sigma, 0.0_dp, cfg%enable_two_phase)
-    alpha_time = merge(1.5_dp, 1.0_dp, cfg%time_scheme == TIME_SCHEME_GEAR .and. fields%has_nm1)
+    alpha_time = merge(1.5_dp, 1.0_dp, (.not. cfg%enable_ssp_rk3_momentum) .and. cfg%time_scheme == TIME_SCHEME_GEAR .and. fields%has_nm1)
     dvol = mesh%dx * mesh%dy
 
     loc_u_max = 0.0_dp
@@ -1229,6 +1314,7 @@ contains
 
     integer  :: i, j
     real(dp) :: dx, dy, div_val, r_loc, dt_val, chi_dt, resid_comp
+    real(dp) :: uc, vc, dp_dx, dp_dy, dT_dx, dT_dy, beta_th, b1, b2, c_frac, T_prev
 
     dx = mesh%dx
     dy = mesh%dy
@@ -1248,7 +1334,28 @@ contains
             dt_val > 1.0e-30_dp .and. allocated(fields%chi_T)) then
           if (fields%chi_T(i, j) > 1.0e-15_dp) then
             chi_dt = fields%chi_T(i, j) / dt_val
-            resid_comp = div_val + chi_dt * (fields%p(i, j) - fields%p_old(i, j))
+            uc = 0.5_dp * (fields%u(i, j) + fields%u(i + 1, j))
+            vc = 0.5_dp * (fields%v(i, j) + fields%v(i, j + 1))
+            dp_dx = (fields%p_old(i + 1, j) - fields%p_old(i - 1, j)) / (2.0_dp * dx)
+            dp_dy = (fields%p_old(i, j + 1) - fields%p_old(i, j - 1)) / (2.0_dp * dy)
+            resid_comp = div_val + chi_dt * (fields%p(i, j) - fields%p_old(i, j)) + &
+                         fields%chi_T(i, j) * (uc * dp_dx + vc * dp_dy)
+            if (cfg%enable_energy) then
+               c_frac = merge(max(0.0_dp, min(1.0_dp, fields%C(i, j))), 1.0_dp, cfg%enable_two_phase)
+               b1 = eos_compute_beta_thermal(cfg%eos1_type, fields%p_old(i, j), fields%T(i, j), fields%rho(i, j), &
+                                             cfg%gamma1, cfg%cv1, cfg%r_gas1, cfg%p_inf1)
+               if (cfg%enable_two_phase) then
+                  b2 = eos_compute_beta_thermal(cfg%eos2_type, fields%p_old(i, j), fields%T(i, j), fields%rho(i, j), &
+                                                cfg%gamma2, cfg%cv2, cfg%r_gas2, cfg%p_inf2)
+               else
+                  b2 = b1
+               end if
+               beta_th = c_frac * b1 + (1.0_dp - c_frac) * b2
+               T_prev = fields%T_nm1(i, j)
+               dT_dx = (fields%T(i + 1, j) - fields%T(i - 1, j)) / (2.0_dp * dx)
+               dT_dy = (fields%T(i, j + 1) - fields%T(i, j - 1)) / (2.0_dp * dy)
+               resid_comp = resid_comp + beta_th * ((fields%T(i, j) - T_prev) / dt_val + uc * dT_dx + vc * dT_dy)
+            end if
             fields%p(i, j) = fields%p(i, j) - r_loc * resid_comp
           else
             fields%p(i, j) = fields%p(i, j) - r_loc * div_val
@@ -1278,18 +1385,20 @@ contains
     real(dp) :: cE_raw, cW_raw, cE_visc, cW_visc, diag_wall_x
     real(dp) :: F_E, F_W, F_N, F_S, conv_diag, conv_W, conv_E, conv_S, conv_N
     real(dp) :: al_E, al_W, al_N, al_S, r_E, r_W, r_N, r_S, brink, newt, mu_avg_obs, aP
-    real(dp) :: reg_p, diag_comp
+    real(dp) :: reg_p, diag_comp, visc_elong_coeff
     real(dp) :: u_aP_2d(0:mesh%nx_local+1, 0:mesh%ny_local+1)
     real(dp) :: v_aP_2d(0:mesh%nx_local+1, 0:mesh%ny_local+1)
     integer  :: i, j, dof, u_nx, v_ny, nx, ny, dof_u, dof_v
-    logical  :: is_wall, is_solid_obs, is_al
+    logical  :: is_wall, is_solid_obs, is_al, use_conv
 
     dt_safe = merge(dt, 1.0_dp, dt > 1.0e-30_dp)
-    if (cfg%time_scheme == TIME_SCHEME_GEAR .and. fields%has_nm1) then
+    use_conv = cfg%enable_convection .and. (.not. (cfg%compressible .and. cfg%enable_ssp_rk3_momentum))
+    if ((.not. cfg%enable_ssp_rk3_momentum) .and. cfg%time_scheme == TIME_SCHEME_GEAR .and. fields%has_nm1) then
       alpha_time = 1.5_dp
     else
       alpha_time = 1.0_dp
     end if
+    visc_elong_coeff = merge(4.0_dp / 3.0_dp, 2.0_dp, cfg%compressible)
     is_al = (cfg%solver_type == SOLVER_AUGMENTED_LAGRANGIAN .or. &
              cfg%solver_type == SOLVER_AAL .or. &
              cfg%solver_type == SOLVER_CAAL)
@@ -1345,8 +1454,8 @@ contains
 
         mu_e = fields%mu(i, j)
         mu_w = fields%mu(i - 1, j)
-        cE = 2.0_dp * mu_e * (dy / dx)
-        cW = 2.0_dp * mu_w * (dy / dx)
+        cE = visc_elong_coeff * mu_e * (dy / dx)
+        cW = visc_elong_coeff * mu_w * (dy / dx)
         cN_raw = fields%mu_node(i, j + 1) * (dx / dy)
         cS_raw = fields%mu_node(i, j)     * (dx / dy)
 
@@ -1380,7 +1489,7 @@ contains
         end if
 
         conv_diag = 0.0_dp; conv_W = 0.0_dp; conv_E = 0.0_dp; conv_S = 0.0_dp; conv_N = 0.0_dp
-        if (cfg%enable_convection) then
+        if (use_conv) then
           call compute_u_conv_fluxes(mesh, cfg, fields, i, j, dx, dy, F_E, F_W, F_N, F_S)
           conv_diag = rho_u * (max(F_E, 0.0_dp) + max(-F_W, 0.0_dp) + max(F_N, 0.0_dp) + max(-F_S, 0.0_dp))
           conv_E = rho_u * max(-F_E, 0.0_dp)
@@ -1409,7 +1518,7 @@ contains
         end if
 
         newt = 0.0_dp
-        if (cfg%enable_convection .and. cfg%convective_linearization == CONV_LIN_NEWTON) then
+        if (use_conv .and. cfg%convective_linearization == CONV_LIN_NEWTON) then
           du_dx = (fields%u(i + 1, j) - fields%u(i - 1, j)) / (2.0_dp * dx)
           newt = rho_u * max(0.0_dp, du_dx) * dvol
         end if
@@ -1470,8 +1579,8 @@ contains
 
         mu_n = fields%mu(i, j)
         mu_s = fields%mu(i, j - 1)
-        cN = 2.0_dp * mu_n * (dx / dy)
-        cS = 2.0_dp * mu_s * (dx / dy)
+        cN = visc_elong_coeff * mu_n * (dx / dy)
+        cS = visc_elong_coeff * mu_s * (dx / dy)
         cE_raw = fields%mu_node(i + 1, j) * (dy / dx)
         cW_raw = fields%mu_node(i, j)     * (dy / dx)
 
@@ -1489,7 +1598,7 @@ contains
         end if
 
         conv_diag = 0.0_dp; conv_W = 0.0_dp; conv_E = 0.0_dp; conv_S = 0.0_dp; conv_N = 0.0_dp
-        if (cfg%enable_convection) then
+        if (use_conv) then
           call compute_v_conv_fluxes(mesh, cfg, fields, i, j, dx, dy, F_E, F_W, F_N, F_S)
           conv_diag = rho_v * (max(F_E, 0.0_dp) + max(-F_W, 0.0_dp) + max(F_N, 0.0_dp) + max(-F_S, 0.0_dp))
           conv_E = merge(0.0_dp, rho_v * max(-F_E, 0.0_dp), i == nx .and. mesh%is_boundary_right)
@@ -1518,7 +1627,7 @@ contains
         end if
 
         newt = 0.0_dp
-        if (cfg%enable_convection .and. cfg%convective_linearization == CONV_LIN_NEWTON) then
+        if (use_conv .and. cfg%convective_linearization == CONV_LIN_NEWTON) then
           dv_dy = (fields%v(i, j + 1) - fields%v(i, j - 1)) / (2.0_dp * dy)
           newt = rho_v * max(0.0_dp, dv_dy) * dvol
         end if
@@ -2055,7 +2164,8 @@ contains
     type(flow_fields_t),    intent(inout) :: fields
     real(dp),               intent(in) :: dt
 
-    integer  :: i, j, nx, ny, u_nx, v_ny
+    integer  :: i, j, nx, ny, u_nx, v_ny, i_min_w, i_max_e, j_min_s, j_max_n
+    logical  :: use_cui
     real(dp) :: dx, dy
     real(dp), allocatable :: u_adv1(:, :), v_adv1(:, :), u_adv2(:, :), v_adv2(:, :)
     real(dp), allocatable :: rho_n(:, :), rho_1(:, :), rho_2(:, :), div_rho(:, :)
@@ -2071,247 +2181,135 @@ contains
     dy = mesh%dy
     u_nx = nx + merge(1, 0, mesh%is_boundary_right)
     v_ny = ny + merge(1, 0, mesh%is_boundary_top)
+    i_min_w = merge(1, 0, mesh%is_boundary_left)
+    i_max_e = merge(u_nx, nx + 1, mesh%is_boundary_right)
+    j_min_s = merge(1, 0, mesh%is_boundary_bottom)
+    j_max_n = merge(ny, ny + 1, mesh%is_boundary_top)
+    use_cui = .not. cfg%enable_two_phase
 
     allocate(u_adv1(0:nx+1, 0:ny+1), v_adv1(0:nx+1, 0:ny+1))
     allocate(u_adv2(0:nx+1, 0:ny+1), v_adv2(0:nx+1, 0:ny+1))
 
-    ! Vitesses advectrices extrapolées
-    u_adv1 = 2.0_dp * fields%u - fields%u_old
-    v_adv1 = 2.0_dp * fields%v - fields%v_old
-    u_adv2 = 1.5_dp * fields%u - 0.5_dp * fields%u_old
-    v_adv2 = 1.5_dp * fields%v - 0.5_dp * fields%v_old
+    ! Vitesses advectrices extrapolées (Fluids 2024 : v_adv^(1) = 2 v^n - v^{n-1}, v_adv^(2) = 1.5 v^n - 0.5 v^{n-1})
+    if (fields%has_nm1 .and. allocated(fields%u_nm1) .and. allocated(fields%v_nm1)) then
+       u_adv1 = 2.0_dp * fields%u - fields%u_nm1
+       v_adv1 = 2.0_dp * fields%v - fields%v_nm1
+       u_adv2 = 1.5_dp * fields%u - 0.5_dp * fields%u_nm1
+       v_adv2 = 1.5_dp * fields%v - 0.5_dp * fields%v_nm1
+    else
+       u_adv1 = fields%u
+       v_adv1 = fields%v
+       u_adv2 = fields%u
+       v_adv2 = fields%v
+    end if
 
     ! 1. Advection SSP-RK3 pour rho
     allocate(rho_n(0:nx+1, 0:ny+1), rho_1(0:nx+1, 0:ny+1), rho_2(0:nx+1, 0:ny+1), div_rho(0:nx+1, 0:ny+1))
     rho_n = fields%rho
 
     ! Étape 1a
-    div_rho = 0.0_dp
-    do j = 1, ny
-       do i = 1, nx
-          u_e = fields%u(i + 1, j)
-          u_w = fields%u(i, j)
-          v_n = fields%v(i, j + 1)
-          v_s = fields%v(i, j)
-          phi_e = merge(rho_n(i, j), rho_n(i + 1, j), u_e >= 0.0_dp)
-          phi_w = merge(rho_n(i - 1, j), rho_n(i, j), u_w >= 0.0_dp)
-          phi_n = merge(rho_n(i, j), rho_n(i, j + 1), v_n >= 0.0_dp)
-          phi_s = merge(rho_n(i, j - 1), rho_n(i, j), v_s >= 0.0_dp)
-          div_rho(i, j) = (u_e * phi_e - u_w * phi_w) / dx + (v_n * phi_n - v_s * phi_s) / dy
-       end do
-    end do
+    call div_flux_cell_cui(mesh, rho_n, fields%u, fields%v, dx, dy, use_cui, div_rho)
     rho_1 = rho_n - dt * div_rho
     call exchange_halos_scalar(rho_1, mesh)
+    if (mesh%is_boundary_left)   rho_1(0, 0:ny+1)    = rho_1(1, 0:ny+1)
+    if (mesh%is_boundary_right)  rho_1(nx+1, 0:ny+1) = rho_1(nx, 0:ny+1)
+    if (mesh%is_boundary_bottom) rho_1(0:nx+1, 0)    = rho_1(0:nx+1, 1)
+    if (mesh%is_boundary_top)    rho_1(0:nx+1, ny+1) = rho_1(0:nx+1, ny)
 
     ! Étape 1b
-    div_rho = 0.0_dp
-    do j = 1, ny
-       do i = 1, nx
-          u_e = u_adv1(i + 1, j)
-          u_w = u_adv1(i, j)
-          v_n = v_adv1(i, j + 1)
-          v_s = v_adv1(i, j)
-          phi_e = merge(rho_1(i, j), rho_1(i + 1, j), u_e >= 0.0_dp)
-          phi_w = merge(rho_1(i - 1, j), rho_1(i, j), u_w >= 0.0_dp)
-          phi_n = merge(rho_1(i, j), rho_1(i, j + 1), v_n >= 0.0_dp)
-          phi_s = merge(rho_1(i, j - 1), rho_1(i, j), v_s >= 0.0_dp)
-          div_rho(i, j) = (u_e * phi_e - u_w * phi_w) / dx + (v_n * phi_n - v_s * phi_s) / dy
-       end do
-    end do
+    call div_flux_cell_cui(mesh, rho_1, u_adv1, v_adv1, dx, dy, use_cui, div_rho)
     rho_2 = 0.75_dp * rho_n + 0.25_dp * rho_1 - 0.25_dp * dt * div_rho
     call exchange_halos_scalar(rho_2, mesh)
+    if (mesh%is_boundary_left)   rho_2(0, 0:ny+1)    = rho_2(1, 0:ny+1)
+    if (mesh%is_boundary_right)  rho_2(nx+1, 0:ny+1) = rho_2(nx, 0:ny+1)
+    if (mesh%is_boundary_bottom) rho_2(0:nx+1, 0)    = rho_2(0:nx+1, 1)
+    if (mesh%is_boundary_top)    rho_2(0:nx+1, ny+1) = rho_2(0:nx+1, ny)
+
+    allocate(rhou_n(0:nx+1, 0:ny+1), rhou_1(0:nx+1, 0:ny+1), rhou_2(0:nx+1, 0:ny+1), div_u_k(0:nx+1, 0:ny+1))
+    allocate(rhov_n(0:nx+1, 0:ny+1), rhov_1(0:nx+1, 0:ny+1), rhov_2(0:nx+1, 0:ny+1), div_v_k(0:nx+1, 0:ny+1))
+    rhou_n = fields%rho_u * fields%u
+    rhov_n = fields%rho_v * fields%v
 
     ! Étape 1c
-    div_rho = 0.0_dp
-    do j = 1, ny
-       do i = 1, nx
-          u_e = u_adv2(i + 1, j)
-          u_w = u_adv2(i, j)
-          v_n = v_adv2(i, j + 1)
-          v_s = v_adv2(i, j)
-          phi_e = merge(rho_2(i, j), rho_2(i + 1, j), u_e >= 0.0_dp)
-          phi_w = merge(rho_2(i - 1, j), rho_2(i, j), u_w >= 0.0_dp)
-          phi_n = merge(rho_2(i, j), rho_2(i, j + 1), v_n >= 0.0_dp)
-          phi_s = merge(rho_2(i, j - 1), rho_2(i, j), v_s >= 0.0_dp)
-          div_rho(i, j) = (u_e * phi_e - u_w * phi_w) / dx + (v_n * phi_n - v_s * phi_s) / dy
-       end do
-    end do
+    call div_flux_cell_cui(mesh, rho_2, u_adv2, v_adv2, dx, dy, use_cui, div_rho)
     fields%rho = (1.0_dp / 3.0_dp) * rho_n + (2.0_dp / 3.0_dp) * rho_2 - (2.0_dp / 3.0_dp) * dt * div_rho
     call exchange_halos_scalar(fields%rho, mesh)
+    if (mesh%is_boundary_left)   fields%rho(0, 0:ny+1)    = fields%rho(1, 0:ny+1)
+    if (mesh%is_boundary_right)  fields%rho(nx+1, 0:ny+1) = fields%rho(nx, 0:ny+1)
+    if (mesh%is_boundary_bottom) fields%rho(0:nx+1, 0)    = fields%rho(0:nx+1, 1)
+    if (mesh%is_boundary_top)    fields%rho(0:nx+1, ny+1) = fields%rho(0:nx+1, ny)
 
-    ! Actualiser rho_u et rho_v
-    do j = 1, ny
+    ! Actualiser rho_u et rho_v (rho^*)
+    do j = 0, ny + 1
        do i = 1, nx + 1
           fields%rho_u(i, j) = 0.5_dp * (fields%rho(i - 1, j) + fields%rho(i, j))
        end do
     end do
     do j = 1, ny + 1
-       do i = 1, nx
+       do i = 0, nx + 1
           fields%rho_v(i, j) = 0.5_dp * (fields%rho(i, j - 1) + fields%rho(i, j))
        end do
     end do
+    call exchange_halos_velocity(fields%rho_u, fields%rho_v, mesh)
 
     ! 2. Advection SSP-RK3 pour rhou
-    allocate(rhou_n(0:nx+1, 0:ny+1), rhou_1(0:nx+1, 0:ny+1), rhou_2(0:nx+1, 0:ny+1), div_u_k(0:nx+1, 0:ny+1))
-    rhou_n = fields%rho_u * fields%u
-
-    div_u_k = 0.0_dp
-    do j = 1, ny
-       do i = 1, u_nx
-          u_c = 0.5_dp * (fields%u(i, j) + merge(fields%u(i + 1, j), fields%u(i, j), i < nx + 1))
-          u_w = 0.5_dp * (fields%u(i, j) + merge(fields%u(i - 1, j), fields%u(i, j), i > 1))
-          v_node_n = 0.5_dp * (fields%v(min(nx, i), j + 1) + fields%v(max(1, i - 1), j + 1))
-          v_node_s = 0.5_dp * (fields%v(min(nx, i), j) + fields%v(max(1, i - 1), j))
-          val_e = merge(rhou_n(i, j), rhou_n(min(nx + 1, i + 1), j), u_c >= 0.0_dp)
-          val_w = merge(rhou_n(max(1, i - 1), j), rhou_n(i, j), u_w >= 0.0_dp)
-          val_n = merge(rhou_n(i, j), rhou_n(i, min(ny, j + 1)), v_node_n >= 0.0_dp)
-          val_s = merge(rhou_n(i, max(1, j - 1)), rhou_n(i, j), v_node_s >= 0.0_dp)
-          div_u_k(i, j) = (u_c * val_e - u_w * val_w) / dx + (v_node_n * val_n - v_node_s * val_s) / dy
-       end do
-    end do
+    call div_flux_u_cui(mesh, rhou_n, fields%u, fields%v, dx, dy, u_nx, i_min_w, i_max_e, j_min_s, j_max_n, use_cui, div_u_k)
     rhou_1 = rhou_n - dt * div_u_k
+    call exchange_halos_scalar(rhou_1, mesh)
 
-    div_u_k = 0.0_dp
-    do j = 1, ny
-       do i = 1, u_nx
-          u_c = 0.5_dp * (u_adv1(i, j) + merge(u_adv1(i + 1, j), u_adv1(i, j), i < nx + 1))
-          u_w = 0.5_dp * (u_adv1(i, j) + merge(u_adv1(i - 1, j), u_adv1(i, j), i > 1))
-          v_node_n = 0.5_dp * (v_adv1(min(nx, i), j + 1) + v_adv1(max(1, i - 1), j + 1))
-          v_node_s = 0.5_dp * (v_adv1(min(nx, i), j) + v_adv1(max(1, i - 1), j))
-          val_e = merge(rhou_1(i, j), rhou_1(min(nx + 1, i + 1), j), u_c >= 0.0_dp)
-          val_w = merge(rhou_1(max(1, i - 1), j), rhou_1(i, j), u_w >= 0.0_dp)
-          val_n = merge(rhou_1(i, j), rhou_1(i, min(ny, j + 1)), v_node_n >= 0.0_dp)
-          val_s = merge(rhou_1(i, max(1, j - 1)), rhou_1(i, j), v_node_s >= 0.0_dp)
-          div_u_k(i, j) = (u_c * val_e - u_w * val_w) / dx + (v_node_n * val_n - v_node_s * val_s) / dy
-       end do
-    end do
+    call div_flux_u_cui(mesh, rhou_1, u_adv1, v_adv1, dx, dy, u_nx, i_min_w, i_max_e, j_min_s, j_max_n, use_cui, div_u_k)
     rhou_2 = 0.75_dp * rhou_n + 0.25_dp * rhou_1 - 0.25_dp * dt * div_u_k
+    call exchange_halos_scalar(rhou_2, mesh)
 
-    div_u_k = 0.0_dp
-    do j = 1, ny
-       do i = 1, u_nx
-          u_c = 0.5_dp * (u_adv2(i, j) + merge(u_adv2(i + 1, j), u_adv2(i, j), i < nx + 1))
-          u_w = 0.5_dp * (u_adv2(i, j) + merge(u_adv2(i - 1, j), u_adv2(i, j), i > 1))
-          v_node_n = 0.5_dp * (v_adv2(min(nx, i), j + 1) + v_adv2(max(1, i - 1), j + 1))
-          v_node_s = 0.5_dp * (v_adv2(min(nx, i), j) + v_adv2(max(1, i - 1), j))
-          val_e = merge(rhou_2(i, j), rhou_2(min(nx + 1, i + 1), j), u_c >= 0.0_dp)
-          val_w = merge(rhou_2(max(1, i - 1), j), rhou_2(i, j), u_w >= 0.0_dp)
-          val_n = merge(rhou_2(i, j), rhou_2(i, min(ny, j + 1)), v_node_n >= 0.0_dp)
-          val_s = merge(rhou_2(i, max(1, j - 1)), rhou_2(i, j), v_node_s >= 0.0_dp)
-          div_u_k(i, j) = (u_c * val_e - u_w * val_w) / dx + (v_node_n * val_n - v_node_s * val_s) / dy
-       end do
-    end do
+    call div_flux_u_cui(mesh, rhou_2, u_adv2, v_adv2, dx, dy, u_nx, i_min_w, i_max_e, j_min_s, j_max_n, use_cui, div_u_k)
     fields%rhou_star = (1.0_dp / 3.0_dp) * rhou_n + (2.0_dp / 3.0_dp) * rhou_2 - (2.0_dp / 3.0_dp) * dt * div_u_k
 
     ! 3. Advection SSP-RK3 pour rhov
-    allocate(rhov_n(0:nx+1, 0:ny+1), rhov_1(0:nx+1, 0:ny+1), rhov_2(0:nx+1, 0:ny+1), div_v_k(0:nx+1, 0:ny+1))
-    rhov_n = fields%rho_v * fields%v
-
-    div_v_k = 0.0_dp
-    do j = 1, v_ny
-       do i = 1, nx
-          v_c = 0.5_dp * (fields%v(i, j) + merge(fields%v(i, j + 1), fields%v(i, j), j < ny + 1))
-          v_s = 0.5_dp * (fields%v(i, j) + merge(fields%v(i, j - 1), fields%v(i, j), j > 1))
-          u_node_e = 0.5_dp * (fields%u(i + 1, min(ny, j)) + fields%u(i + 1, max(1, j - 1)))
-          u_node_w = 0.5_dp * (fields%u(i, min(ny, j)) + fields%u(i, max(1, j - 1)))
-          val_e = merge(rhov_n(i, j), rhov_n(i + 1, j), u_node_e >= 0.0_dp)
-          val_w = merge(rhov_n(i - 1, j), rhov_n(i, j), u_node_w >= 0.0_dp)
-          val_n = merge(rhov_n(i, j), rhov_n(i, j + 1), v_c >= 0.0_dp)
-          val_s = merge(rhov_n(i, j - 1), rhov_n(i, j), v_s >= 0.0_dp)
-          div_v_k(i, j) = (u_node_e * val_e - u_node_w * val_w) / dx + (v_c * val_n - v_s * val_s) / dy
-       end do
-    end do
+    call div_flux_v_cui(mesh, rhov_n, fields%u, fields%v, dx, dy, v_ny, j_min_s, use_cui, div_v_k)
     rhov_1 = rhov_n - dt * div_v_k
     call exchange_halos_velocity(rhou_1, rhov_1, mesh)
 
-    div_v_k = 0.0_dp
-    do j = 1, v_ny
-       do i = 1, nx
-          v_c = 0.5_dp * (v_adv1(i, j) + merge(v_adv1(i, j + 1), v_adv1(i, j), j < ny + 1))
-          v_s = 0.5_dp * (v_adv1(i, j) + merge(v_adv1(i, j - 1), v_adv1(i, j), j > 1))
-          u_node_e = 0.5_dp * (u_adv1(i + 1, min(ny, j)) + u_adv1(i + 1, max(1, j - 1)))
-          u_node_w = 0.5_dp * (u_adv1(i, min(ny, j)) + u_adv1(i, max(1, j - 1)))
-          val_e = merge(rhov_1(i, j), rhov_1(i + 1, j), u_node_e >= 0.0_dp)
-          val_w = merge(rhov_1(i - 1, j), rhov_1(i, j), u_node_w >= 0.0_dp)
-          val_n = merge(rhov_1(i, j), rhov_1(i, j + 1), v_c >= 0.0_dp)
-          val_s = merge(rhov_1(i, j - 1), rhov_1(i, j), v_s >= 0.0_dp)
-          div_v_k(i, j) = (u_node_e * val_e - u_node_w * val_w) / dx + (v_c * val_n - v_s * val_s) / dy
-       end do
-    end do
+    call div_flux_v_cui(mesh, rhov_1, u_adv1, v_adv1, dx, dy, v_ny, j_min_s, use_cui, div_v_k)
     rhov_2 = 0.75_dp * rhov_n + 0.25_dp * rhov_1 - 0.25_dp * dt * div_v_k
     call exchange_halos_velocity(rhou_2, rhov_2, mesh)
 
-    div_v_k = 0.0_dp
-    do j = 1, v_ny
-       do i = 1, nx
-          v_c = 0.5_dp * (v_adv2(i, j) + merge(v_adv2(i, j + 1), v_adv2(i, j), j < ny + 1))
-          v_s = 0.5_dp * (v_adv2(i, j) + merge(v_adv2(i, j - 1), v_adv2(i, j), j > 1))
-          u_node_e = 0.5_dp * (u_adv2(i + 1, min(ny, j)) + u_adv2(i + 1, max(1, j - 1)))
-          u_node_w = 0.5_dp * (u_adv2(i, min(ny, j)) + u_adv2(i, max(1, j - 1)))
-          val_e = merge(rhov_2(i, j), rhov_2(i + 1, j), u_node_e >= 0.0_dp)
-          val_w = merge(rhov_2(i - 1, j), rhov_2(i, j), u_node_w >= 0.0_dp)
-          val_n = merge(rhov_2(i, j), rhov_2(i, j + 1), v_c >= 0.0_dp)
-          val_s = merge(rhov_2(i, j - 1), rhov_2(i, j), v_s >= 0.0_dp)
-          div_v_k(i, j) = (u_node_e * val_e - u_node_w * val_w) / dx + (v_c * val_n - v_s * val_s) / dy
-       end do
-    end do
+    call div_flux_v_cui(mesh, rhov_2, u_adv2, v_adv2, dx, dy, v_ny, j_min_s, use_cui, div_v_k)
     fields%rhov_star = (1.0_dp / 3.0_dp) * rhov_n + (2.0_dp / 3.0_dp) * rhov_2 - (2.0_dp / 3.0_dp) * dt * div_v_k
     call exchange_halos_velocity(fields%rhou_star, fields%rhov_star, mesh)
 
-    ! 4. Advection SSP-RK3 pour rhoe si compressible
+    ! 4. Advection SSP-RK3 pour rhoe si compressible (avec rho_n avant mise à jour rho_star)
     if (cfg%compressible) then
        allocate(rhoe_n(0:nx+1, 0:ny+1), rhoe_1(0:nx+1, 0:ny+1), rhoe_2(0:nx+1, 0:ny+1), div_e(0:nx+1, 0:ny+1))
-       rhoe_n = fields%rho * fields%energy
+       rhoe_n = rho_n * fields%energy
+       call exchange_halos_scalar(rhoe_n, mesh)
+       if (mesh%is_boundary_left)   rhoe_n(0, 0:ny+1)    = rhoe_n(1, 0:ny+1)
+       if (mesh%is_boundary_right)  rhoe_n(nx+1, 0:ny+1) = rhoe_n(nx, 0:ny+1)
+       if (mesh%is_boundary_bottom) rhoe_n(0:nx+1, 0)    = rhoe_n(0:nx+1, 1)
+       if (mesh%is_boundary_top)    rhoe_n(0:nx+1, ny+1) = rhoe_n(0:nx+1, ny)
 
-       div_e = 0.0_dp
-       do j = 1, ny
-          do i = 1, nx
-             u_e = fields%u(i + 1, j)
-             u_w = fields%u(i, j)
-             v_n = fields%v(i, j + 1)
-             v_s = fields%v(i, j)
-             phi_e = merge(rhoe_n(i, j), rhoe_n(i + 1, j), u_e >= 0.0_dp)
-             phi_w = merge(rhoe_n(i - 1, j), rhoe_n(i, j), u_w >= 0.0_dp)
-             phi_n = merge(rhoe_n(i, j), rhoe_n(i, j + 1), v_n >= 0.0_dp)
-             phi_s = merge(rhoe_n(i, j - 1), rhoe_n(i, j), v_s >= 0.0_dp)
-             div_e(i, j) = (u_e * phi_e - u_w * phi_w) / dx + (v_n * phi_n - v_s * phi_s) / dy
-          end do
-       end do
+       call div_flux_cell_cui(mesh, rhoe_n, fields%u, fields%v, dx, dy, use_cui, div_e)
        rhoe_1 = rhoe_n - dt * div_e
        call exchange_halos_scalar(rhoe_1, mesh)
+       if (mesh%is_boundary_left)   rhoe_1(0, 0:ny+1)    = rhoe_1(1, 0:ny+1)
+       if (mesh%is_boundary_right)  rhoe_1(nx+1, 0:ny+1) = rhoe_1(nx, 0:ny+1)
+       if (mesh%is_boundary_bottom) rhoe_1(0:nx+1, 0)    = rhoe_1(0:nx+1, 1)
+       if (mesh%is_boundary_top)    rhoe_1(0:nx+1, ny+1) = rhoe_1(0:nx+1, ny)
 
-       div_e = 0.0_dp
-       do j = 1, ny
-          do i = 1, nx
-             u_e = u_adv1(i + 1, j)
-             u_w = u_adv1(i, j)
-             v_n = v_adv1(i, j + 1)
-             v_s = v_adv1(i, j)
-             phi_e = merge(rhoe_1(i, j), rhoe_1(i + 1, j), u_e >= 0.0_dp)
-             phi_w = merge(rhoe_1(i - 1, j), rhoe_1(i, j), u_w >= 0.0_dp)
-             phi_n = merge(rhoe_1(i, j), rhoe_1(i, j + 1), v_n >= 0.0_dp)
-             phi_s = merge(rhoe_1(i, j - 1), rhoe_1(i, j), v_s >= 0.0_dp)
-             div_e(i, j) = (u_e * phi_e - u_w * phi_w) / dx + (v_n * phi_n - v_s * phi_s) / dy
-          end do
-       end do
+       call div_flux_cell_cui(mesh, rhoe_1, u_adv1, v_adv1, dx, dy, use_cui, div_e)
        rhoe_2 = 0.75_dp * rhoe_n + 0.25_dp * rhoe_1 - 0.25_dp * dt * div_e
        call exchange_halos_scalar(rhoe_2, mesh)
+       if (mesh%is_boundary_left)   rhoe_2(0, 0:ny+1)    = rhoe_2(1, 0:ny+1)
+       if (mesh%is_boundary_right)  rhoe_2(nx+1, 0:ny+1) = rhoe_2(nx, 0:ny+1)
+       if (mesh%is_boundary_bottom) rhoe_2(0:nx+1, 0)    = rhoe_2(0:nx+1, 1)
+       if (mesh%is_boundary_top)    rhoe_2(0:nx+1, ny+1) = rhoe_2(0:nx+1, ny)
 
-       div_e = 0.0_dp
-       do j = 1, ny
-          do i = 1, nx
-             u_e = u_adv2(i + 1, j)
-             u_w = u_adv2(i, j)
-             v_n = v_adv2(i, j + 1)
-             v_s = v_adv2(i, j)
-             phi_e = merge(rhoe_2(i, j), rhoe_2(i + 1, j), u_e >= 0.0_dp)
-             phi_w = merge(rhoe_2(i - 1, j), rhoe_2(i, j), u_w >= 0.0_dp)
-             phi_n = merge(rhoe_2(i, j), rhoe_2(i, j + 1), v_n >= 0.0_dp)
-             phi_s = merge(rhoe_2(i, j - 1), rhoe_2(i, j), v_s >= 0.0_dp)
-             div_e(i, j) = (u_e * phi_e - u_w * phi_w) / dx + (v_n * phi_n - v_s * phi_s) / dy
-          end do
-       end do
+       call div_flux_cell_cui(mesh, rhoe_2, u_adv2, v_adv2, dx, dy, use_cui, div_e)
        fields%rhoe_star = (1.0_dp / 3.0_dp) * rhoe_n + (2.0_dp / 3.0_dp) * rhoe_2 - (2.0_dp / 3.0_dp) * dt * div_e
+       call exchange_halos_scalar(fields%rhoe_star, mesh)
+       if (mesh%is_boundary_left)   fields%rhoe_star(0, 0:ny+1)    = fields%rhoe_star(1, 0:ny+1)
+       if (mesh%is_boundary_right)  fields%rhoe_star(nx+1, 0:ny+1) = fields%rhoe_star(nx, 0:ny+1)
+       if (mesh%is_boundary_bottom) fields%rhoe_star(0:nx+1, 0)    = fields%rhoe_star(0:nx+1, 1)
+       if (mesh%is_boundary_top)    fields%rhoe_star(0:nx+1, ny+1) = fields%rhoe_star(0:nx+1, ny)
        deallocate(rhoe_n, rhoe_1, rhoe_2, div_e)
     end if
 
@@ -2333,7 +2331,12 @@ contains
 
     integer  :: i, j, nx, ny
     real(dp) :: dx, dy, u_e, u_w, v_n, v_s, p_e, p_w, p_n, p_s, div_vp
-    real(dp) :: uc, vc, v_sq, grav_work, rhoe_star_val, rhoe_new, rho_new, e_new, u_int
+    real(dp) :: uc, vc, v_sq, grav_work, visc_work, cap_work, rhoe_star_val, rhoe_new, rho_new, e_new
+    real(dp) :: du_dx_c, dv_dy_c, div_c, du_dy_nd, dv_dx_nd
+    real(dp) :: v_e, v_w, u_n, u_s, txx_e, txx_w, txy_e, txy_w, tyy_n, tyy_s, txy_n, txy_s
+    real(dp) :: tv_e, tv_w, tv_n, tv_s, fx_c, fy_c
+    real(dp) :: c_frac, gam1, gam2, cv1, cv2, cv_eff, q_eff, pinf_eff, b_eff, covol
+    real(dp), allocatable :: tau_xx(:, :), tau_yy(:, :), tau_xy(:, :)
 
     if (.not. cfg%compressible) return
 
@@ -2341,6 +2344,33 @@ contains
     ny = mesh%ny_local
     dx = mesh%dx
     dy = mesh%dy
+
+    allocate(tau_xx(0:nx+1, 0:ny+1), tau_yy(0:nx+1, 0:ny+1), tau_xy(0:nx+1, 0:ny+1))
+    tau_xx = 0.0_dp; tau_yy = 0.0_dp; tau_xy = 0.0_dp
+
+    do j = 1, ny
+       do i = 1, nx
+          du_dx_c = (fields%u(i + 1, j) - fields%u(i, j)) / dx
+          dv_dy_c = (fields%v(i, j + 1) - fields%v(i, j)) / dy
+          div_c = du_dx_c + dv_dy_c
+          tau_xx(i, j) = fields%mu(i, j) * (2.0_dp * du_dx_c - (2.0_dp / 3.0_dp) * div_c)
+          tau_yy(i, j) = fields%mu(i, j) * (2.0_dp * dv_dy_c - (2.0_dp / 3.0_dp) * div_c)
+       end do
+    end do
+    call exchange_halos_scalar(tau_xx, mesh)
+    call exchange_halos_scalar(tau_yy, mesh)
+    if (mesh%is_boundary_left)   then; tau_xx(0, 0:ny+1)    = tau_xx(1, 0:ny+1);  tau_yy(0, 0:ny+1)    = tau_yy(1, 0:ny+1);  end if
+    if (mesh%is_boundary_right)  then; tau_xx(nx+1, 0:ny+1) = tau_xx(nx, 0:ny+1); tau_yy(nx+1, 0:ny+1) = tau_yy(nx, 0:ny+1); end if
+    if (mesh%is_boundary_bottom) then; tau_xx(0:nx+1, 0)    = tau_xx(0:nx+1, 1);  tau_yy(0:nx+1, 0)    = tau_yy(0:nx+1, 1);  end if
+    if (mesh%is_boundary_top)    then; tau_xx(0:nx+1, ny+1) = tau_xx(0:nx+1, ny); tau_yy(0:nx+1, ny+1) = tau_yy(0:nx+1, ny); end if
+
+    do j = 1, ny + 1
+       do i = 1, nx + 1
+          du_dy_nd = (fields%u(i, j) - fields%u(i, j - 1)) / dy
+          dv_dx_nd = (fields%v(i, j) - fields%v(i - 1, j)) / dx
+          tau_xy(i, j) = fields%mu_node(i, j) * (du_dy_nd + dv_dx_nd)
+       end do
+    end do
 
     do j = 1, ny
        do i = 1, nx
@@ -2356,17 +2386,43 @@ contains
 
           div_vp = (u_e * p_e - u_w * p_w) / dx + (v_n * p_n - v_s * p_s) / dy
 
+          v_e = 0.25_dp * (fields%v(i, j) + fields%v(i + 1, j) + fields%v(i, j + 1) + fields%v(i + 1, j + 1))
+          v_w = 0.25_dp * (fields%v(i - 1, j) + fields%v(i, j) + fields%v(i - 1, j + 1) + fields%v(i, j + 1))
+          u_n = 0.25_dp * (fields%u(i, j) + fields%u(i + 1, j) + fields%u(i, j + 1) + fields%u(i + 1, j + 1))
+          u_s = 0.25_dp * (fields%u(i, j - 1) + fields%u(i + 1, j - 1) + fields%u(i, j) + fields%u(i + 1, j))
+
+          txx_e = 0.5_dp * (tau_xx(i, j) + tau_xx(i + 1, j))
+          txx_w = 0.5_dp * (tau_xx(i - 1, j) + tau_xx(i, j))
+          txy_e = 0.5_dp * (tau_xy(i + 1, j) + tau_xy(i + 1, j + 1))
+          txy_w = 0.5_dp * (tau_xy(i, j) + tau_xy(i, j + 1))
+          tyy_n = 0.5_dp * (tau_yy(i, j) + tau_yy(i, j + 1))
+          tyy_s = 0.5_dp * (tau_yy(i, j - 1) + tau_yy(i, j))
+          txy_n = 0.5_dp * (tau_xy(i, j + 1) + tau_xy(i + 1, j + 1))
+          txy_s = 0.5_dp * (tau_xy(i, j) + tau_xy(i + 1, j))
+
+          tv_e = u_e * txx_e + v_e * txy_e
+          tv_w = u_w * txx_w + v_w * txy_w
+          tv_n = u_n * txy_n + v_n * tyy_n
+          tv_s = u_s * txy_s + v_s * tyy_s
+          visc_work = (tv_e - tv_w) / dx + (tv_n - tv_s) / dy
+
           uc = 0.5_dp * (u_e + u_w)
           vc = 0.5_dp * (v_n + v_s)
           v_sq = uc * uc + vc * vc
 
           grav_work = fields%rho(i, j) * (cfg%gx * uc + cfg%gy * vc)
+          cap_work = 0.0_dp
+          if (cfg%enable_two_phase) then
+             fx_c = 0.5_dp * (fields%fx_sigma(i, j) + fields%fx_sigma(i + 1, j))
+             fy_c = 0.5_dp * (fields%fy_sigma(i, j) + fields%fy_sigma(i, j + 1))
+             cap_work = fx_c * uc + fy_c * vc
+          end if
 
           rhoe_star_val = fields%rho(i, j) * fields%energy(i, j)
-          if (allocated(fields%rhoe_star)) then
+          if (cfg%enable_ssp_rk3_momentum .and. allocated(fields%rhoe_star)) then
              rhoe_star_val = fields%rhoe_star(i, j)
           end if
-          rhoe_new = rhoe_star_val + dt * (-div_vp + grav_work)
+          rhoe_new = rhoe_star_val + dt * (-div_vp + visc_work + grav_work + cap_work)
 
           rho_new = max(1.0e-6_dp, fields%rho(i, j))
           e_new = rhoe_new / rho_new
@@ -2374,12 +2430,39 @@ contains
           fields%rho_e(i, j) = rhoe_new
           fields%energy(i, j) = e_new
 
-          fields%T(i, j) = eos_compute_temperature(cfg%eos1_type, e_new, v_sq, cfg%gamma1, cfg%r_gas1)
+          if (.not. cfg%enable_two_phase) then
+             fields%T(i, j) = eos_compute_temperature(cfg%eos1_type, e_new, v_sq, cfg%gamma1, cfg%r_gas1, &
+                                                      cfg%cv1, cfg%p_inf1, cfg%b_nasg1, cfg%q_nasg1, rho_new)
+          else
+             c_frac = max(0.0_dp, min(1.0_dp, fields%C(i, j)))
+             if ((cfg%eos1_type == EOS_INCOMPRESSIBLE .or. cfg%eos1_type == EOS_LINEAR) .and. &
+                 (cfg%eos2_type == EOS_INCOMPRESSIBLE .or. cfg%eos2_type == EOS_LINEAR)) then
+                fields%T(i, j) = 300.0_dp
+             else
+                gam1 = merge(cfg%gamma1, 1.4_dp, cfg%gamma1 > 1.0_dp)
+                gam2 = merge(cfg%gamma2, 1.4_dp, cfg%gamma2 > 1.0_dp)
+                if (cfg%cv1 > 0.0_dp) then; cv1 = cfg%cv1
+                else if (cfg%r_gas1 > 0.0_dp) then; cv1 = cfg%r_gas1 / (gam1 - 1.0_dp)
+                else; cv1 = 717.5_dp; end if
+                if (cfg%cv2 > 0.0_dp) then; cv2 = cfg%cv2
+                else if (cfg%r_gas2 > 0.0_dp) then; cv2 = cfg%r_gas2 / (gam2 - 1.0_dp)
+                else; cv2 = 717.5_dp; end if
+                cv_eff = c_frac * cv1 + (1.0_dp - c_frac) * cv2
+                q_eff = c_frac * cfg%q_nasg1 + (1.0_dp - c_frac) * cfg%q_nasg2
+                pinf_eff = c_frac * cfg%p_inf1 + (1.0_dp - c_frac) * cfg%p_inf2
+                b_eff = c_frac * cfg%b_nasg1 + (1.0_dp - c_frac) * cfg%b_nasg2
+                covol = max(0.0_dp, 1.0_dp / rho_new - b_eff)
+                fields%T(i, j) = max(1.0_dp, (e_new - 0.5_dp * v_sq - q_eff - pinf_eff * covol) / max(1.0e-12_dp, cv_eff))
+             end if
+          end if
        end do
     end do
 
+    call exchange_halos_scalar(fields%rho_e, mesh)
     call exchange_halos_scalar(fields%energy, mesh)
     call exchange_halos_scalar(fields%T, mesh)
+    call apply_thermal_boundary_conditions(mesh, cfg, fields)
+    deallocate(tau_xx, tau_yy, tau_xy)
   end subroutine ns_solve_total_energy
 
   !-----------------------------------------------------------------------------
@@ -2496,5 +2579,139 @@ contains
     F_N = 0.5_dp * (v_n + v_n_N) * dx
     F_S = 0.5_dp * (v_n_S_val + v_n) * dx
   end subroutine compute_v_conv_fluxes
+
+  pure real(dp) function cui_face(q_UU, q_U, q_D, q_DD, vel, has_UU, has_DD, use_cui) result(res)
+    real(dp), intent(in) :: q_UU, q_U, q_D, q_DD, vel
+    logical,  intent(in) :: has_UU, has_DD, use_cui
+    real(dp) :: dq, psi, r
+
+    if (.not. use_cui) then
+       res = merge(q_U, q_D, vel >= 0.0_dp)
+       return
+    end if
+
+    dq = q_D - q_U
+    psi = 0.0_dp
+    if (vel >= 0.0_dp) then
+       if (has_UU .and. abs(dq) > 1.0e-14_dp) then
+          r = (q_U - q_UU) / dq
+          psi = max(0.0_dp, min(2.0_dp * r, (2.0_dp + r) / 3.0_dp, 2.0_dp))
+       end if
+       res = q_U + 0.5_dp * psi * dq
+    else
+       if (has_DD .and. abs(dq) > 1.0e-14_dp) then
+          r = (q_DD - q_D) / dq
+          psi = max(0.0_dp, min(2.0_dp * r, (2.0_dp + r) / 3.0_dp, 2.0_dp))
+       end if
+       res = q_D - 0.5_dp * psi * dq
+    end if
+  end function cui_face
+
+  pure subroutine div_flux_cell_cui(mesh, phi, u_adv, v_adv, dx, dy, use_cui, div_f)
+    type(mesh_2d_t), intent(in) :: mesh
+    real(dp), intent(in)  :: phi(0:mesh%nx_local+1, 0:mesh%ny_local+1)
+    real(dp), intent(in)  :: u_adv(0:mesh%nx_local+1, 0:mesh%ny_local+1)
+    real(dp), intent(in)  :: v_adv(0:mesh%nx_local+1, 0:mesh%ny_local+1)
+    real(dp), intent(in)  :: dx, dy
+    logical,  intent(in)  :: use_cui
+    real(dp), intent(out) :: div_f(0:mesh%nx_local+1, 0:mesh%ny_local+1)
+    integer  :: i, j, nx, ny
+    logical  :: has_im2, has_ip2, has_jm2, has_jp2
+    real(dp) :: u_e, u_w, v_n, v_s, p_c, p_w1, p_e1, p_s1, p_n1, p_w2, p_e2, p_s2, p_n2
+    real(dp) :: phi_e, phi_w, phi_n, phi_s
+
+    nx = mesh%nx_local
+    ny = mesh%ny_local
+    div_f = 0.0_dp
+    do j = 1, ny
+       do i = 1, nx
+          u_e = u_adv(i + 1, j); u_w = u_adv(i, j)
+          v_n = v_adv(i, j + 1); v_s = v_adv(i, j)
+          has_im2 = (i - 2 >= 0); has_ip2 = (i + 2 <= nx + 1)
+          has_jm2 = (j - 2 >= 0); has_jp2 = (j + 2 <= ny + 1)
+          p_c  = phi(i, j)
+          p_w1 = phi(i - 1, j); p_e1 = phi(i + 1, j)
+          p_s1 = phi(i, j - 1); p_n1 = phi(i, j + 1)
+          p_w2 = merge(phi(max(0, i - 2), j), p_w1, has_im2)
+          p_e2 = merge(phi(min(nx + 1, i + 2), j), p_e1, has_ip2)
+          p_s2 = merge(phi(i, max(0, j - 2)), p_s1, has_jm2)
+          p_n2 = merge(phi(i, min(ny + 1, j + 2)), p_n1, has_jp2)
+          phi_e = cui_face(p_w1, p_c, p_e1, p_e2, u_e, .true., has_ip2, use_cui)
+          phi_w = cui_face(p_w2, p_w1, p_c, p_e1, u_w, has_im2, .true., use_cui)
+          phi_n = cui_face(p_s1, p_c, p_n1, p_n2, v_n, .true., has_jp2, use_cui)
+          phi_s = cui_face(p_s2, p_s1, p_c, p_n1, v_s, has_jm2, .true., use_cui)
+          div_f(i, j) = (u_e * phi_e - u_w * phi_w) / dx + (v_n * phi_n - v_s * phi_s) / dy
+       end do
+    end do
+  end subroutine div_flux_cell_cui
+
+  pure subroutine div_flux_u_cui(mesh, rhou, u_adv, v_adv, dx, dy, u_nx, i_min_w, i_max_e, j_min_s, j_max_n, use_cui, div_fu)
+    type(mesh_2d_t), intent(in) :: mesh
+    real(dp), intent(in)  :: rhou(0:mesh%nx_local+1, 0:mesh%ny_local+1)
+    real(dp), intent(in)  :: u_adv(0:mesh%nx_local+1, 0:mesh%ny_local+1)
+    real(dp), intent(in)  :: v_adv(0:mesh%nx_local+1, 0:mesh%ny_local+1)
+    real(dp), intent(in)  :: dx, dy
+    integer,  intent(in)  :: u_nx, i_min_w, i_max_e, j_min_s, j_max_n
+    logical,  intent(in)  :: use_cui
+    real(dp), intent(out) :: div_fu(0:mesh%nx_local+1, 0:mesh%ny_local+1)
+    integer  :: i, j, nx, ny
+    real(dp) :: u_c, u_w, v_node_n, v_node_s, val_e, val_w, val_n, val_s
+
+    nx = mesh%nx_local; ny = mesh%ny_local
+    div_fu = 0.0_dp
+    do j = 1, ny
+       do i = 1, u_nx
+          u_c = 0.5_dp * (u_adv(i, j) + merge(u_adv(i + 1, j), u_adv(i, j), i < i_max_e))
+          u_w = 0.5_dp * (u_adv(i, j) + merge(u_adv(i - 1, j), u_adv(i, j), i > i_min_w))
+          v_node_n = 0.5_dp * (v_adv(min(nx, i), j + 1) + v_adv(max(0, i - 1), j + 1))
+          v_node_s = 0.5_dp * (v_adv(min(nx, i), j)     + v_adv(max(0, i - 1), j))
+          val_e = cui_face(rhou(max(i_min_w, i - 1), j), rhou(i, j), &
+                           rhou(min(i_max_e, i + 1), j), rhou(min(i_max_e, i + 2), j), u_c, i - 1 >= i_min_w, i + 2 <= i_max_e, use_cui)
+          val_w = cui_face(rhou(max(i_min_w, i - 2), j), rhou(max(i_min_w, i - 1), j), &
+                           rhou(i, j), rhou(min(i_max_e, i + 1), j), u_w, i - 2 >= i_min_w, i + 1 <= i_max_e, use_cui)
+          val_n = cui_face(rhou(i, max(j_min_s, j - 1)), rhou(i, j), &
+                           rhou(i, min(j_max_n, j + 1)), rhou(i, min(j_max_n, j + 2)), v_node_n, j - 1 >= j_min_s, j + 2 <= j_max_n, use_cui)
+          val_s = cui_face(rhou(i, max(j_min_s, j - 2)), rhou(i, max(j_min_s, j - 1)), &
+                           rhou(i, j), rhou(i, min(j_max_n, j + 1)), v_node_s, j - 2 >= j_min_s, j + 1 <= j_max_n, use_cui)
+          div_fu(i, j) = (u_c * val_e - u_w * val_w) / dx + (v_node_n * val_n - v_node_s * val_s) / dy
+       end do
+    end do
+  end subroutine div_flux_u_cui
+
+  pure subroutine div_flux_v_cui(mesh, rhov, u_adv, v_adv, dx, dy, v_ny, j_min_s, use_cui, div_fv)
+    type(mesh_2d_t), intent(in) :: mesh
+    real(dp), intent(in)  :: rhov(0:mesh%nx_local+1, 0:mesh%ny_local+1)
+    real(dp), intent(in)  :: u_adv(0:mesh%nx_local+1, 0:mesh%ny_local+1)
+    real(dp), intent(in)  :: v_adv(0:mesh%nx_local+1, 0:mesh%ny_local+1)
+    real(dp), intent(in)  :: dx, dy
+    integer,  intent(in)  :: v_ny, j_min_s
+    logical,  intent(in)  :: use_cui
+    real(dp), intent(out) :: div_fv(0:mesh%nx_local+1, 0:mesh%ny_local+1)
+    integer  :: i, j, nx, ny, i_min_w, i_max_e, j_max_n
+    real(dp) :: v_c, v_s, u_node_e, u_node_w, val_e, val_w, val_n, val_s
+
+    nx = mesh%nx_local; ny = mesh%ny_local
+    i_min_w = merge(1, 0, mesh%is_boundary_left)
+    i_max_e = merge(nx, nx + 1, mesh%is_boundary_right)
+    j_max_n = merge(v_ny, ny + 1, mesh%is_boundary_top)
+    div_fv = 0.0_dp
+    do j = 1, v_ny
+       do i = 1, nx
+          v_c = 0.5_dp * (v_adv(i, j) + merge(v_adv(i, j + 1), v_adv(i, j), j < j_max_n))
+          v_s = 0.5_dp * (v_adv(i, j) + merge(v_adv(i, j - 1), v_adv(i, j), j > j_min_s))
+          u_node_e = 0.5_dp * (u_adv(i + 1, min(ny, j)) + u_adv(i + 1, max(0, j - 1)))
+          u_node_w = 0.5_dp * (u_adv(i,     min(ny, j)) + u_adv(i,     max(0, j - 1)))
+          val_e = cui_face(rhov(max(i_min_w, i - 1), j), rhov(i, j), &
+                           rhov(min(i_max_e, i + 1), j), rhov(min(i_max_e, i + 2), j), u_node_e, i - 1 >= i_min_w, i + 2 <= i_max_e, use_cui)
+          val_w = cui_face(rhov(max(i_min_w, i - 2), j), rhov(max(i_min_w, i - 1), j), &
+                           rhov(i, j), rhov(min(i_max_e, i + 1), j), u_node_w, i - 2 >= i_min_w, i + 1 <= i_max_e, use_cui)
+          val_n = cui_face(rhov(i, max(j_min_s, j - 1)), rhov(i, j), &
+                           rhov(i, min(j_max_n, j + 1)), rhov(i, min(j_max_n, j + 2)), v_c, j - 1 >= j_min_s, j + 2 <= j_max_n, use_cui)
+          val_s = cui_face(rhov(i, max(j_min_s, j - 2)), rhov(i, max(j_min_s, j - 1)), &
+                           rhov(i, j), rhov(i, min(j_max_n, j + 1)), v_s, j - 2 >= j_min_s, j + 1 <= j_max_n, use_cui)
+          div_fv(i, j) = (u_node_e * val_e - u_node_w * val_w) / dx + (v_c * val_n - v_s * val_s) / dy
+       end do
+    end do
+  end subroutine div_flux_v_cui
 
 end module module_navier_stokes

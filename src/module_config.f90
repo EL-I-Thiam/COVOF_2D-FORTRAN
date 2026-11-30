@@ -241,6 +241,8 @@ contains
     if (trim(ttype_str) == "DIRICHLET") then
        ! Affectation et calcul numérique
        bc%thermal_type = THERMAL_DIRICHLET
+    else if (trim(ttype_str) == "PERIODIC") then
+       bc%thermal_type = BC_PERIODIC
     ! Branche par défaut si condition non satisfaite
     else
        ! Affectation et calcul numérique
@@ -584,6 +586,7 @@ contains
        cfg%solver_type = SOLVER_CAAL
        cfg%adaptative_al = .true.
        cfg%compressible = .true.
+       call json_get_bool(buf, "physics.enable_ssp_rk3_momentum", cfg%enable_ssp_rk3_momentum, .true.)
        cfg%linear_solver = LINEAR_BICGSTAB2
     else if (trim(str_val) == "ADAPTATIVE_AUGMENTED_LAGRANGIAN" .or. &
              trim(str_val) == "ADAPTIVE_AUGMENTED_LAGRANGIAN" .or. &

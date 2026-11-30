@@ -105,6 +105,7 @@ contains
     real(dp) :: y_c_ls, delta_ls, k_ls, amp_ls, factor_u_ls, dy_c_ls, sgn_y_ls, exp_decay_ls, c_u_ls, a_val_ls
     ! Déclaration des variables pour l'amorce de jet visqueux (Cas 3.3 Fluids 2021)
     real(dp) :: x_c_vj, half_w_vj, stub_h_vj, v_in_vj
+    real(dp) :: p_init_val, T_init_val, c_frac, e1, e2, uc_e, vc_e, gam_e, cv_e, covol_e
 
     ! Affectation et calcul numérique
     success = .false.
@@ -139,6 +140,16 @@ contains
 
     ! 3. Allocation des champs décalés MAC
     call this%fields%allocate(this%mesh)
+
+    if (this%config%compressible) then
+       p_init_val = merge(this%config%ic_p0, 1.01325e5_dp, this%config%ic_p0 > 0.0_dp)
+       T_init_val = merge(this%config%T_ref, 300.0_dp, this%config%T_ref > 0.0_dp)
+       this%fields%p = p_init_val
+       this%fields%p_old = p_init_val
+       this%fields%T = T_init_val
+       this%fields%T_old = T_init_val
+       this%fields%T_nm1 = T_init_val
+    end if
 
     ! 4. Initialisation du module d'interface VOF et des conditions initiales
     call this%tracker%init(this%config)
@@ -300,7 +311,7 @@ contains
     end if
 
     ! Initialisation quasi-statique de la vitesse pour compression de gaz isotherme (Fluids 2024, Cas 4.2)
-    if (this%config%compressible .and. this%config%bc_bottom%v > 0.0_dp) then
+    if (this%config%compressible .and. this%config%ic_type == IC_DAM_BREAK .and. this%config%bc_bottom%v > 0.0_dp) then
        v_ny = this%mesh%ny_local
        if (this%mesh%is_boundary_top) v_ny = v_ny + 1
        do j = 1, v_ny
@@ -316,8 +327,10 @@ contains
        call apply_velocity_bc(this%fields, this%mesh, this%config, .false.)
     end if
 
-    ! Initialisation du champ thermique si activé
-    if (this%config%enable_energy) then
+    ! Initialisation du champ thermique et énergie totale si activés
+    if (this%config%enable_energy .and. &
+        (.not. this%config%compressible .or. abs(this%config%bc_left%T) > 1.0e-12_dp .or. &
+         abs(this%config%bc_right%T) > 1.0e-12_dp)) then
        ! Boucle spatiale sur les cellules locales selon l'axe vertical Y (ordonnées)
        do j = 1, this%mesh%ny_local
           ! Boucle spatiale selon l'axe horizontal X (accès contigu colonne-major)
@@ -332,6 +345,61 @@ contains
        call sync_cell_scalar(this%mesh, this%fields%T)
        ! Appel de sous-programme modulaire
        call apply_thermal_boundary_conditions(this%mesh, this%config, this%fields)
+    end if
+    if (this%config%compressible) then
+       if (this%config%enable_energy) then
+          call apply_thermal_boundary_conditions(this%mesh, this%config, this%fields)
+       end if
+       this%fields%T_old = this%fields%T
+       this%fields%T_nm1 = this%fields%T
+       do j = 0, this%mesh%ny_local + 1
+          do i = 0, this%mesh%nx_local + 1
+             if (this%config%enable_two_phase) then
+                c_frac = max(0.0_dp, min(1.0_dp, this%fields%C(i, j)))
+             else
+                c_frac = 1.0_dp
+             end if
+             gam_e = merge(this%config%gamma1, 1.4_dp, this%config%gamma1 > 1.0_dp)
+             if (this%config%cv1 > 0.0_dp) then
+                cv_e = this%config%cv1
+             else if (this%config%r_gas1 > 0.0_dp) then
+                cv_e = this%config%r_gas1 / (gam_e - 1.0_dp)
+             else
+                cv_e = 717.5_dp
+             end if
+             e1 = cv_e * this%fields%T(i, j)
+             if (this%config%eos1_type == EOS_NASG) then
+                covol_e = merge(max(0.0_dp, 1.0_dp / this%fields%rho(i, j) - this%config%b_nasg1), 0.0_dp, &
+                                this%fields%rho(i, j) > 1.0e-6_dp)
+                e1 = e1 + this%config%q_nasg1 + this%config%p_inf1 * covol_e
+             end if
+             if (this%config%enable_two_phase) then
+                gam_e = merge(this%config%gamma2, 1.4_dp, this%config%gamma2 > 1.0_dp)
+                if (this%config%cv2 > 0.0_dp) then
+                   cv_e = this%config%cv2
+                else if (this%config%r_gas2 > 0.0_dp) then
+                   cv_e = this%config%r_gas2 / (gam_e - 1.0_dp)
+                else
+                   cv_e = 717.5_dp
+                end if
+                e2 = cv_e * this%fields%T(i, j)
+                if (this%config%eos2_type == EOS_NASG) then
+                   covol_e = merge(max(0.0_dp, 1.0_dp / this%fields%rho(i, j) - this%config%b_nasg2), 0.0_dp, &
+                                   this%fields%rho(i, j) > 1.0e-6_dp)
+                   e2 = e2 + this%config%q_nasg2 + this%config%p_inf2 * covol_e
+                end if
+             else
+                e2 = e1
+             end if
+             uc_e = 0.0_dp; vc_e = 0.0_dp
+             if (i >= 1 .and. i <= this%mesh%nx_local) uc_e = 0.5_dp * (this%fields%u(i, j) + this%fields%u(i + 1, j))
+             if (j >= 1 .and. j <= this%mesh%ny_local) vc_e = 0.5_dp * (this%fields%v(i, j) + this%fields%v(i, j + 1))
+             this%fields%energy(i, j) = c_frac * e1 + (1.0_dp - c_frac) * e2 + 0.5_dp * (uc_e * uc_e + vc_e * vc_e)
+             this%fields%rho_e(i, j) = this%fields%rho(i, j) * this%fields%energy(i, j)
+          end do
+       end do
+       call sync_cell_scalar(this%mesh, this%fields%energy)
+       call sync_cell_scalar(this%mesh, this%fields%rho_e)
     end if
 
     ! 5. Initialisation du solveur Navier-Stokes et préconditionneurs
@@ -508,12 +576,14 @@ contains
        if (step > 1) then
           this%fields%u_nm1 = this%fields%u_old
           this%fields%v_nm1 = this%fields%v_old
+          this%fields%T_nm1 = this%fields%T_old
           this%fields%rho_u_nm1 = this%fields%rho_u_old
           this%fields%rho_v_nm1 = this%fields%rho_v_old
           this%fields%has_nm1 = .true.
        else
           this%fields%u_nm1 = this%fields%u
           this%fields%v_nm1 = this%fields%v
+          this%fields%T_nm1 = this%fields%T
           this%fields%rho_u_nm1 = this%fields%rho_u
           this%fields%rho_v_nm1 = this%fields%rho_v
           this%fields%has_nm1 = .false.
@@ -612,16 +682,17 @@ contains
           end do
        end if
 
-       ! 7.2 Mise à jour barotrope des masses volumiques rho_m(p^{n+1}) en régime diphasique compressible
-       if (this%config%compressible .and. this%config%enable_two_phase) then
-          call update_physical_properties(this%fields, this%mesh, this%config)
-       end if
-
-       ! 7.5 Résolution de l'énergie (totale si compressible non-isotherme, thermique si Boussinesq)
+       ! 7.2 Résolution de l'énergie (totale si compressible non-isotherme, thermique si Boussinesq)
        if (this%config%compressible .and. this%config%enable_energy) then
           call this%ns_solver%solve_total_energy(this%mesh, this%config, this%fields, dt)
        else if (this%config%enable_energy) then
           call this%ns_solver%solve_energy(this%mesh, this%config, this%fields, dt)
+       end if
+
+       ! 7.5 Mise à jour des propriétés EOS (rho préservé en monophasique SSP-RK3; reconstruit depuis C en diphasique)
+       if (this%config%compressible) then
+          call update_physical_properties(this%fields, this%mesh, this%config, &
+               skip_rho_update=((.not. this%config%enable_two_phase) .and. this%config%enable_ssp_rk3_momentum))
        end if
 
        ! Affectation et calcul numérique

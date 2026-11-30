@@ -104,6 +104,7 @@ contains
 
     ! 3. Création du communicateur virtuel cartésien MPI 2D
     call MPI_Cart_create(comm_world, 2, dims, periods, 1, mesh%cart_comm, ierr)
+    mesh%comm = mesh%cart_comm
     call MPI_Comm_rank(mesh%cart_comm, mesh%rank, ierr)
     call MPI_Cart_coords(mesh%cart_comm, mesh%rank, 2, coords, ierr)
     mesh%coord_x = coords(1)

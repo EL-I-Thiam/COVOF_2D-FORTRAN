@@ -252,23 +252,22 @@ contains
           if (i > 0 .and. i < nx + 1 .and. j > 0 .and. j < ny + 1) then
              grad_x = abs(C(i + 1, j) - C(i - 1, j))
              grad_y = abs(C(i, j + 1) - C(i, j - 1))
-          else
-             grad_x = 1.0_dp
-             grad_y = 0.0_dp
-          end if
-
-          if (grad_x >= grad_y) then
-             if (i > 0 .and. C(i - 1, j) >= C(i + 1, j)) then
-                snx = 1.0_dp; sny = 0.0_dp
+             if (grad_x >= grad_y) then
+                if (C(i - 1, j) >= C(i + 1, j)) then
+                   snx = 1.0_dp; sny = 0.0_dp
+                else
+                   snx = -1.0_dp; sny = 0.0_dp
+                end if
              else
-                snx = -1.0_dp; sny = 0.0_dp
+                if (C(i, j - 1) >= C(i, j + 1)) then
+                   snx = 0.0_dp; sny = 1.0_dp
+                else
+                   snx = 0.0_dp; sny = -1.0_dp
+                end if
              end if
           else
-             if (j > 0 .and. C(i, j - 1) >= C(i, j + 1)) then
-                snx = 0.0_dp; sny = 1.0_dp
-             else
-                snx = 0.0_dp; sny = -1.0_dp
-             end if
+             snx = 1.0_dp
+             sny = 0.0_dp
           end if
 
           a = compute_alpha(xmin, xmax, ymin, ymax, snx, sny, c_val)
