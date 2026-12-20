@@ -5,7 +5,7 @@ module module_interface_vof
   use module_mesh, only: mesh_2d_t, x_center, y_center, x_face, y_face, is_in_obstacle
   use module_fields, only: flow_fields_t
   use module_config, only: config_t
-  use module_mpi_comm, only: exchange_halos_scalar, apply_vof_bc
+  use module_mpi_comm, only: exchange_halos_scalar, apply_vof_bc, sync_u, sync_v, sync_cell_scalar, apply_velocity_bc
   use module_eos, only: eos_compute_chi_T, eos_compute_density
   use module_interface_reconstruction, only: interface_segment_t, cut_box_area, compute_alpha, &
                                             reconstruct_interface, evaluate_limiter
@@ -19,6 +19,7 @@ module module_interface_vof
   public :: set_initial_conditions
   public :: advect_vof
   public :: update_physical_properties
+  public :: update_turbulence_viscosity
   public :: compute_curvature_and_csf
   public :: smooth_svof_helmholtz
   public :: write_vof_markers_vtk
@@ -330,21 +331,33 @@ contains
        end do
     end do
 
-    ! 3. Détection des obstacles solides pour la pénalisation de Brinkman
+    ! 3. Détection des obstacles solides pour la pénalisation de Brinkman (multi-obstacles P2 + fallback)
     fields%solid_mask = 0
-    ! Évaluation de la condition logique
-    if (cfg%obs_enabled) then
-       ! Boucle spatiale sur les cellules locales selon l'axe vertical Y (ordonnées)
+    if (allocated(cfg%obstacles) .and. size(cfg%obstacles) > 0) then
        do j = 0, ny + 1
-          ! Affectation et calcul numérique
           y = y_center(mesh, j)
-          ! Boucle spatiale selon l'axe horizontal X (accès contigu colonne-major)
           do i = 0, nx + 1
-             ! Affectation et calcul numérique
+             x = x_center(mesh, i)
+             block
+               integer :: ko
+               do ko = 1, size(cfg%obstacles)
+                  if (is_in_obstacle(x, y, cfg%obstacles(ko)%obs_type, cfg%obstacles(ko)%x0, &
+                                     cfg%obstacles(ko)%y0, cfg%obstacles(ko)%x1, cfg%obstacles(ko)%y1, &
+                                     cfg%obstacles(ko)%xc, cfg%obstacles(ko)%yc, cfg%obstacles(ko)%radius)) then
+                     fields%solid_mask(i, j) = 1
+                     exit
+                  end if
+               end do
+             end block
+          end do
+       end do
+    else if (cfg%obs_enabled) then
+       do j = 0, ny + 1
+          y = y_center(mesh, j)
+          do i = 0, nx + 1
              x = x_center(mesh, i)
              if (is_in_obstacle(x, y, cfg%obs_type, cfg%obs_x0, cfg%obs_y0, cfg%obs_x1, cfg%obs_y1, &
                                 cfg%obs_xc, cfg%obs_yc, cfg%obs_radius)) then
-                ! Affectation et calcul numérique
                 fields%solid_mask(i, j) = 1
              end if
           end do
@@ -489,10 +502,18 @@ contains
     integer :: i, j, nx, ny
     ! Déclaration de variable locale / paramètre de calcul
     real(dp) :: c, y, z, mu_val, m_sw, m_se, m_nw, m_ne, chi1, chi2, rho1, rho2, c_node, denom
-    logical :: skip_rho
+    real(dp) :: beta_s_eff, s_loc, rho1_eff, mu1_eff, kd_exp, kd_fac
+    logical :: skip_rho, use_sed_rho, use_sed_visc
 
     skip_rho = .false.
     if (present(skip_rho_update)) skip_rho = skip_rho_update
+    use_sed_rho = cfg%sediment%enabled .and. (.not. cfg%compressible) .and. &
+                  (trim(cfg%sediment%buoyancy_mode) == "FULL_DENSITY") .and. allocated(fields%S)
+    use_sed_visc = cfg%sediment%enabled .and. &
+                   (trim(cfg%sediment%viscosity_model) == "KRIEGER_DOUGHERTY") .and. allocated(fields%S)
+    beta_s_eff = cfg%sediment%beta_s
+    if (beta_s_eff < 0.0_dp) beta_s_eff = (cfg%sediment%rho_s - cfg%rho1) / max(1.0e-12_dp, cfg%rho1)
+    kd_exp = -2.5_dp * max(0.1_dp, cfg%sediment%S_max)
 
     ! Affectation et calcul numérique
     nx = mesh%nx_local
@@ -502,12 +523,36 @@ contains
     ! Évaluation de la condition logique
     if (.not. cfg%enable_two_phase) then
        if (.not. cfg%compressible) then
-          ! Calcul de la masse volumique locale ou interpolée aux faces
-          fields%rho = cfg%rho1
-          ! Calcul de la masse volumique locale ou interpolée aux faces
-          fields%rho_u = cfg%rho1
-          ! Calcul de la masse volumique locale ou interpolée aux faces
-          fields%rho_v = cfg%rho1
+          if (use_sed_rho) then
+             do j = 0, ny + 1
+                do i = 0, nx + 1
+                   s_loc = max(0.0_dp, fields%S(i, j))
+                   fields%rho(i, j) = cfg%rho1 * (1.0_dp + beta_s_eff * s_loc)
+                end do
+             end do
+             call exchange_halos_scalar(fields%rho, mesh)
+             if (mesh%is_boundary_left)   fields%rho(0, :)    = fields%rho(1, :)
+             if (mesh%is_boundary_right)  fields%rho(nx+1, :) = fields%rho(nx, :)
+             if (mesh%is_boundary_bottom) fields%rho(:, 0)    = fields%rho(:, 1)
+             if (mesh%is_boundary_top)    fields%rho(:, ny+1) = fields%rho(:, ny)
+             do j = 1, ny
+                do i = 1, nx + 1
+                   fields%rho_u(i, j) = 0.5_dp * (fields%rho(i - 1, j) + fields%rho(i, j))
+                end do
+             end do
+             do j = 1, ny + 1
+                do i = 1, nx
+                   fields%rho_v(i, j) = 0.5_dp * (fields%rho(i, j - 1) + fields%rho(i, j))
+                end do
+             end do
+          else
+             ! Calcul de la masse volumique locale ou interpolée aux faces
+             fields%rho = cfg%rho1
+             ! Calcul de la masse volumique locale ou interpolée aux faces
+             fields%rho_u = cfg%rho1
+             ! Calcul de la masse volumique locale ou interpolée aux faces
+             fields%rho_v = cfg%rho1
+          end if
        else
           do j = 0, ny + 1
              do i = 0, nx + 1
@@ -549,7 +594,7 @@ contains
              end do
           end do
        end if
-       ! Évaluation de la condition logique
+       ! Viscosité de base (Exponentielle / Constante)
        if (cfg%viscosity_model == VISC_EXPONENTIAL) then
           ! Loi de viscosité exponentielle : mu(z) = mu0 * exp(a * (z/e)^2) avec z = y - e
           do j = 0, ny + 1
@@ -564,12 +609,55 @@ contains
              mu_val = cfg%visc_mu0 * exp(cfg%visc_a * (z / cfg%visc_e)**2)
              fields%mu_node(:, j) = mu_val
           end do
-       ! Branche par défaut si condition non satisfaite
        else
-          ! Calcul de la viscosité dynamique locale (harmonique aux nœuds)
           fields%mu = cfg%mu1
-          ! Calcul de la viscosité dynamique locale (harmonique aux nœuds)
           fields%mu_node = cfg%mu1
+       end if
+
+       ! Facteur multiplicatif rhéologique sédimentaire de Krieger-Dougherty (cumulable)
+       if (use_sed_visc) then
+          do j = 0, ny + 1
+             do i = 0, nx + 1
+                s_loc = max(0.0_dp, min(0.95_dp * cfg%sediment%S_max, fields%S(i, j)))
+                kd_fac = max(0.05_dp, 1.0_dp - s_loc / max(1.0e-12_dp, cfg%sediment%S_max))**kd_exp
+                fields%mu(i, j) = fields%mu(i, j) * kd_fac
+             end do
+          end do
+          call exchange_halos_scalar(fields%mu, mesh)
+          if (mesh%is_boundary_left)   fields%mu(0, :)    = fields%mu(1, :)
+          if (mesh%is_boundary_right)  fields%mu(nx+1, :) = fields%mu(nx, :)
+          if (mesh%is_boundary_bottom) fields%mu(:, 0)    = fields%mu(:, 1)
+          if (mesh%is_boundary_top)    fields%mu(:, ny+1) = fields%mu(:, ny)
+          do j = 1, ny + 1
+             do i = 1, nx + 1
+                m_sw = fields%mu(i-1, j-1); m_se = fields%mu(i, j-1)
+                m_nw = fields%mu(i-1, j);   m_ne = fields%mu(i, j)
+                fields%mu_node(i, j) = 4.0_dp / (1.0_dp / m_sw + 1.0_dp / m_se + 1.0_dp / m_nw + 1.0_dp / m_ne)
+             end do
+          end do
+       end if
+       if (cfg%turbulence%enabled .and. allocated(fields%mu_t)) then
+          do j = 0, ny + 1
+             do i = 0, nx + 1
+                fields%mu(i, j) = fields%mu(i, j) + fields%mu_t(i, j)
+             end do
+          end do
+          call exchange_halos_scalar(fields%mu, mesh)
+          if (mesh%is_boundary_left)   fields%mu(0, :)    = fields%mu(1, :)
+          if (mesh%is_boundary_right)  fields%mu(nx+1, :) = fields%mu(nx, :)
+          if (mesh%is_boundary_bottom) fields%mu(:, 0)    = fields%mu(:, 1)
+          if (mesh%is_boundary_top)    fields%mu(:, ny+1) = fields%mu(:, ny)
+          do j = 1, ny + 1
+             do i = 1, nx + 1
+                m_sw = fields%mu(i-1, j-1); m_se = fields%mu(i, j-1)
+                m_nw = fields%mu(i-1, j);   m_ne = fields%mu(i, j)
+                if (m_sw <= 1.0e-30_dp .or. m_se <= 1.0e-30_dp .or. m_nw <= 1.0e-30_dp .or. m_ne <= 1.0e-30_dp) then
+                   fields%mu_node(i, j) = 0.25_dp * (m_sw + m_se + m_nw + m_ne)
+                else
+                   fields%mu_node(i, j) = 4.0_dp / (1.0_dp / m_sw + 1.0_dp / m_se + 1.0_dp / m_nw + 1.0_dp / m_ne)
+                end if
+             end do
+          end do
        end if
        ! Retour à la procédure appelante
        return
@@ -592,7 +680,12 @@ contains
              c = max(0.0_dp, min(1.0_dp, fields%C(i, j)))
           end if
           if (.not. cfg%compressible) then
-             fields%rho(i, j) = c * cfg%rho1 + (1.0_dp - c) * cfg%rho2
+             rho1_eff = cfg%rho1
+             if (use_sed_rho) then
+                s_loc = max(0.0_dp, fields%S(i, j))
+                rho1_eff = cfg%rho1 * (1.0_dp + beta_s_eff * s_loc)
+             end if
+             fields%rho(i, j) = c * rho1_eff + (1.0_dp - c) * cfg%rho2
           else
              rho1 = eos_compute_density(cfg%eos1_type, cfg%rho1, cfg%chi_T1, fields%p(i, j), fields%T(i, j), &
                                         r_gas=cfg%r_gas1, p_inf=cfg%p_inf1, b_nasg=cfg%b_nasg1, gamma=cfg%gamma1, cv=cfg%cv1)
@@ -605,7 +698,16 @@ contains
              chi2 = eos_compute_chi_T(cfg%eos2_type, cfg%chi_T2, fields%p(i, j), rho2, cfg%p_inf2, cfg%b_nasg2)
              fields%chi_T(i, j) = c * chi1 + (1.0_dp - c) * chi2
           end if
-          fields%mu(i, j)  = c * cfg%mu1  + (1.0_dp - c) * cfg%mu2
+          mu1_eff = cfg%mu1
+          if (use_sed_visc) then
+             s_loc = max(0.0_dp, min(0.95_dp * cfg%sediment%S_max, fields%S(i, j)))
+             kd_fac = max(0.05_dp, 1.0_dp - s_loc / max(1.0e-12_dp, cfg%sediment%S_max))**kd_exp
+             mu1_eff = cfg%mu1 * kd_fac
+          end if
+          fields%mu(i, j)  = c * mu1_eff  + (1.0_dp - c) * cfg%mu2
+          if (cfg%turbulence%enabled .and. allocated(fields%mu_t)) then
+             fields%mu(i, j) = fields%mu(i, j) + fields%mu_t(i, j)
+          end if
        end do
     end do
 
@@ -667,6 +769,9 @@ contains
              c_node = max(0.0_dp, min(1.0_dp, c_node))
              denom = cfg%mu2 * c_node + cfg%mu1 * (1.0_dp - c_node)
              fields%mu_node(i, j) = (cfg%mu1 * cfg%mu2) / max(1.0e-30_dp, denom)
+             if (cfg%turbulence%enabled .and. allocated(fields%mu_t_node)) then
+                fields%mu_node(i, j) = fields%mu_node(i, j) + fields%mu_t_node(i, j)
+             end if
           else
              ! Affectation et calcul numérique
              m_sw = fields%mu(i-1, j-1)
@@ -1288,6 +1393,9 @@ contains
     end do
 
     if (x_first) then
+       if (cfg%bc_left%water_height >= 0.0_dp .or. trim(cfg%bc_bottom%profile) == "JET_INLET") then
+          call fill_ghost_c_wy(fields%C)
+       end if
        ! 1. Passe X (Eq. 15 Weymouth & Yue 2010)
        call reconstruct_interface(cfg%reconstruction_method, mesh, fields%C, segments)
        call apply_marker_normals_to_segments(mesh, cfg, fields, fields%C, segments)
@@ -1329,9 +1437,13 @@ contains
           end do
        end do
        call exchange_halos_scalar(c_star, mesh)
-       fields%C = c_star
-       call apply_vof_bc(fields, mesh, cfg)
-       c_star = fields%C
+       if (cfg%bc_left%water_height >= 0.0_dp .or. trim(cfg%bc_bottom%profile) == "JET_INLET") then
+          call fill_ghost_c_wy(c_star)
+       else
+          fields%C = c_star
+          call apply_vof_bc(fields, mesh, cfg)
+          c_star = fields%C
+       end if
 
        ! 2. Passe Y (Eq. 16 Weymouth & Yue 2010)
        call reconstruct_interface(cfg%reconstruction_method, mesh, c_star, segments)
@@ -1375,6 +1487,9 @@ contains
           end do
        end do
     else
+       if (cfg%bc_left%water_height >= 0.0_dp .or. trim(cfg%bc_bottom%profile) == "JET_INLET") then
+          call fill_ghost_c_wy(fields%C)
+       end if
        ! 1. Passe Y (Eq. 16 Weymouth & Yue 2010)
        call reconstruct_interface(cfg%reconstruction_method, mesh, fields%C, segments)
        call apply_marker_normals_to_segments(mesh, cfg, fields, fields%C, segments)
@@ -1416,9 +1531,13 @@ contains
           end do
        end do
        call exchange_halos_scalar(c_star, mesh)
-       fields%C = c_star
-       call apply_vof_bc(fields, mesh, cfg)
-       c_star = fields%C
+       if (cfg%bc_left%water_height >= 0.0_dp .or. trim(cfg%bc_bottom%profile) == "JET_INLET") then
+          call fill_ghost_c_wy(c_star)
+       else
+          fields%C = c_star
+          call apply_vof_bc(fields, mesh, cfg)
+          c_star = fields%C
+       end if
 
        ! 2. Passe X (Eq. 15 Weymouth & Yue 2010)
        call reconstruct_interface(cfg%reconstruction_method, mesh, c_star, segments)
@@ -1465,6 +1584,53 @@ contains
 
     fields%C = c_final
     deallocate(segments, flux_vol, c_star, c_final, c_d, u_adv, v_adv)
+
+  contains
+
+    subroutine fill_ghost_c_wy(c_arr)
+      real(dp), intent(inout) :: c_arr(0:nx+1, 0:ny+1)
+      integer  :: ii, jj
+      real(dp) :: xc_top, half_w_top
+
+      call exchange_halos_scalar(c_arr, mesh)
+      if (mesh%is_boundary_left) then
+         do jj = 1, ny
+            c_arr(0, jj) = c_arr(1, jj)
+         end do
+      end if
+      if (mesh%is_boundary_right) then
+         do jj = 1, ny
+            c_arr(nx + 1, jj) = c_arr(nx, jj)
+         end do
+      end if
+      if (mesh%is_boundary_bottom) then
+         do ii = 1, nx
+            c_arr(ii, 0) = c_arr(ii, 1)
+         end do
+      end if
+      if (mesh%is_boundary_top) then
+         if (trim(cfg%bc_top%profile) == "JET_INLET") then
+            xc_top = merge(cfg%bc_top%jet_center, 0.5_dp * mesh%lx, cfg%bc_top%jet_center > 0.0_dp)
+            half_w_top = merge(0.5_dp * cfg%bc_top%jet_width, 0.04_dp, cfg%bc_top%jet_width > 0.0_dp)
+            do ii = 1, nx
+               if (abs(x_center(mesh, ii) - xc_top) <= half_w_top) then
+                  c_arr(ii, ny + 1) = 0.0_dp
+               else
+                  c_arr(ii, ny + 1) = 1.0_dp
+               end if
+            end do
+         else
+            do ii = 1, nx
+               c_arr(ii, ny + 1) = c_arr(ii, ny)
+            end do
+         end if
+      end if
+      if (mesh%is_boundary_left  .and. mesh%is_boundary_bottom) c_arr(0, 0)       = c_arr(1, 1)
+      if (mesh%is_boundary_right .and. mesh%is_boundary_bottom) c_arr(nx + 1, 0)  = c_arr(nx, 1)
+      if (mesh%is_boundary_left  .and. mesh%is_boundary_top)    c_arr(0, ny + 1)  = c_arr(1, ny)
+      if (mesh%is_boundary_right .and. mesh%is_boundary_top)    c_arr(nx + 1, ny + 1) = c_arr(nx, ny)
+    end subroutine fill_ghost_c_wy
+
   end subroutine advect_vof_weymouth_yue
 
   ! [Procédure/Module] subroutine vof_init
@@ -1691,5 +1857,193 @@ contains
 
     call write_markers_vtk(global_marker_cloud, mesh, output_dir, case_name, step)
   end subroutine write_vof_markers_vtk
+
+  ! [Procédure/Module] subroutine update_turbulence_viscosity (Palier P4 : LES & Parabolic-Rouse)
+  subroutine update_turbulence_viscosity(fields, mesh, cfg)
+    type(flow_fields_t), intent(inout) :: fields
+    type(mesh_2d_t),     intent(in)    :: mesh
+    type(config_t),      intent(in)    :: cfg
+
+    integer  :: i, j, nx, ny, di, dj, in_n, jn_n, ko
+    real(dp) :: dx, dy, delta, cs_d2, cw_d2, cv_val, h_ch, b_s_mix
+    real(dp) :: xc, yc, rho_c, g11, g22, g12_sum, g21_sum, g12, g21
+    real(dp) :: s11, s22, s12, s_ij_sq, s_mag, nu_t, ustar
+    real(dp) :: g2_11, g2_22, g2_12, g2_21, tr_third, sd11, sd22, sd33, sd12, sd_sq, denom
+    real(dp) :: b11, b22, b12, b_beta, g_sq
+    real(dp) :: f_w, d_wall, dist, dx_o, dy_o, nu_lam, u_star_eff, y_plus
+    real(dp) :: dS_dy, ri_g, mt_sw, mt_se, mt_nw, mt_ne
+
+    if (.not. cfg%turbulence%enabled) return
+
+    nx = mesh%nx_local
+    ny = mesh%ny_local
+    if (.not. allocated(fields%mu_t))      allocate(fields%mu_t(0:nx+1, 0:ny+1))
+    if (.not. allocated(fields%mu_t_node)) allocate(fields%mu_t_node(0:nx+1, 0:ny+1))
+    fields%mu_t      = 0.0_dp
+    fields%mu_t_node = 0.0_dp
+
+    call sync_u(mesh, fields%u)
+    call sync_v(mesh, fields%v)
+    call apply_velocity_bc(fields, mesh, cfg, .false.)
+    if (cfg%turbulence%buoyancy_damping .and. cfg%sediment%enabled .and. allocated(fields%S)) then
+       call sync_cell_scalar(mesh, fields%S)
+    end if
+
+    dx      = mesh%dx
+    dy      = mesh%dy
+    delta   = sqrt(dx * dy)
+    cs_d2   = (cfg%turbulence%C_s * delta)**2
+    cw_d2   = (cfg%turbulence%C_w * delta)**2
+    cv_val  = cfg%turbulence%C_v
+    h_ch    = merge(cfg%turbulence%channel_height, mesh%ly, cfg%turbulence%channel_height > 0.0_dp)
+    if (cfg%sediment%beta_s >= 0.0_dp) then
+       b_s_mix = cfg%sediment%beta_s
+    else if (cfg%rho1 > 0.0_dp) then
+       b_s_mix = (cfg%sediment%rho_s - cfg%rho1) / cfg%rho1
+    else
+       b_s_mix = 0.0_dp
+    end if
+
+    do j = 1, ny
+       yc = y_center(mesh, j)
+       do i = 1, nx
+          if (allocated(fields%solid_mask)) then
+             if (fields%solid_mask(i, j) /= 0) then
+                fields%mu_t(i, j) = 0.0_dp
+                cycle
+             end if
+          end if
+          if (cfg%enable_two_phase .and. cfg%turbulence%two_phase_water_only) then
+             if (fields%C(i, j) < 0.5_dp) then
+                fields%mu_t(i, j) = 0.0_dp
+                cycle
+             end if
+          end if
+
+          rho_c = max(1.0e-12_dp, fields%rho(i, j))
+
+          ! Tenseur gradient des vitesses sur grille décalée MAC
+          g11 = (fields%u(i + 1, j) - fields%u(i, j)) / dx
+          g22 = (fields%v(i, j + 1) - fields%v(i, j)) / dy
+
+          g12_sum = 0.0_dp
+          g21_sum = 0.0_dp
+          do dj = 0, 1
+             do di = 0, 1
+                in_n = i + di
+                jn_n = j + dj
+                g12_sum = g12_sum + (fields%u(in_n, jn_n) - fields%u(in_n, jn_n - 1)) / dy
+                g21_sum = g21_sum + (fields%v(in_n, jn_n) - fields%v(in_n - 1, jn_n)) / dx
+             end do
+          end do
+          g12 = 0.25_dp * g12_sum
+          g21 = 0.25_dp * g21_sum
+
+          s11     = g11
+          s22     = g22
+          s12     = 0.5_dp * (g12 + g21)
+          s_ij_sq = s11 * s11 + s22 * s22 + 2.0_dp * s12 * s12
+          s_mag   = sqrt(2.0_dp * s_ij_sq)
+
+          nu_t = 0.0_dp
+          if (trim(cfg%turbulence%model) == "PARABOLIC_ROUSE") then
+             ustar = max(0.0_dp, cfg%turbulence%u_star)
+             nu_t  = 0.41_dp * ustar * max(0.0_dp, yc) * max(0.0_dp, 1.0_dp - yc / max(1.0e-12_dp, h_ch))
+          else if (trim(cfg%turbulence%model) == "WALE") then
+             ! Extension 2D->3D pour préserver la trace nulle de S^d (Cayley-Hamilton en 2D pur sinon)
+             g2_11    = g11 * g11 + g12 * g21
+             g2_22    = g21 * g12 + g22 * g22
+             g2_12    = g12 * (g11 + g22)
+             g2_21    = g21 * (g11 + g22)
+             tr_third = (g2_11 + g2_22) / 3.0_dp
+             sd11     = g2_11 - tr_third
+             sd22     = g2_22 - tr_third
+             sd33     = -tr_third
+             sd12     = 0.5_dp * (g2_12 + g2_21)
+             sd_sq    = sd11 * sd11 + sd22 * sd22 + sd33 * sd33 + 2.0_dp * sd12 * sd12
+             denom    = (s_ij_sq ** 2.5_dp) + (sd_sq ** 1.25_dp)
+             if (denom > 1.0e-30_dp .and. sd_sq > 1.0e-30_dp) then
+                nu_t = cw_d2 * (sd_sq ** 1.5_dp) / denom
+             end if
+          else if (trim(cfg%turbulence%model) == "VREMAN") then
+             b11    = dx * dx * g11 * g11 + dy * dy * g12 * g12
+             b22    = dx * dx * g21 * g21 + dy * dy * g22 * g22
+             b12    = dx * dx * g11 * g21 + dy * dy * g12 * g22
+             b_beta = max(0.0_dp, b11 * b22 - b12 * b12)
+             g_sq   = g11 * g11 + g12 * g12 + g21 * g21 + g22 * g22
+             if (g_sq > 1.0e-30_dp) then
+                nu_t = cv_val * sqrt(b_beta / g_sq)
+             end if
+          else
+             ! SMAGORINSKY par défaut (+ amortissement de Van Driest optionnel)
+             f_w = 1.0_dp
+             if (trim(cfg%turbulence%wall_damping) == "VAN_DRIEST") then
+                xc     = x_center(mesh, i)
+                d_wall = 1.0e10_dp
+                if (cfg%bc_left%btype   == BC_DIRICHLET) d_wall = min(d_wall, xc)
+                if (cfg%bc_right%btype  == BC_DIRICHLET) d_wall = min(d_wall, mesh%lx - xc)
+                if (cfg%bc_bottom%btype == BC_DIRICHLET) d_wall = min(d_wall, yc)
+                if (cfg%bc_top%btype    == BC_DIRICHLET) d_wall = min(d_wall, mesh%ly - yc)
+                if (allocated(cfg%obstacles)) then
+                   do ko = 1, size(cfg%obstacles)
+                      if (cfg%obstacles(ko)%obs_type == OBS_CYLINDER) then
+                         dist = hypot(xc - cfg%obstacles(ko)%xc, yc - cfg%obstacles(ko)%yc) - cfg%obstacles(ko)%radius
+                         if (dist > 0.0_dp) d_wall = min(d_wall, dist)
+                      else if (cfg%obstacles(ko)%obs_type == OBS_BOX) then
+                         dx_o = max(cfg%obstacles(ko)%x0 - xc, 0.0_dp, xc - cfg%obstacles(ko)%x1)
+                         dy_o = max(cfg%obstacles(ko)%y0 - yc, 0.0_dp, yc - cfg%obstacles(ko)%y1)
+                         dist = hypot(dx_o, dy_o)
+                         if (dist > 0.0_dp) d_wall = min(d_wall, dist)
+                      end if
+                   end do
+                end if
+                if (d_wall < 1.0e9_dp) then
+                   nu_lam     = max(1.0e-15_dp, cfg%mu1 / rho_c)
+                   u_star_eff = merge(cfg%turbulence%u_star, sqrt(nu_lam * s_mag), cfg%turbulence%u_star > 0.0_dp)
+                   y_plus     = d_wall * u_star_eff / nu_lam
+                   f_w        = 1.0_dp - exp(-y_plus / 26.0_dp)
+                end if
+             end if
+             nu_t = cs_d2 * (f_w * f_w) * s_mag
+          end if
+
+          if (cfg%turbulence%buoyancy_damping .and. cfg%sediment%enabled .and. allocated(fields%S)) then
+             block
+               logical :: has_bot_s, has_top_s
+               has_bot_s = (j > 1 .or. .not. mesh%is_boundary_bottom)
+               has_top_s = (j < ny .or. .not. mesh%is_boundary_top)
+               dS_dy = 0.0_dp
+               if (has_bot_s .and. has_top_s) then
+                  dS_dy = (fields%S(i, j + 1) - fields%S(i, j - 1)) / (2.0_dp * dy)
+               else if (has_top_s) then
+                  dS_dy = (fields%S(i, j + 1) - fields%S(i, j)) / dy
+               else if (has_bot_s) then
+                  dS_dy = (fields%S(i, j) - fields%S(i, j - 1)) / dy
+               end if
+             end block
+             ri_g = (abs(cfg%gy) * b_s_mix * (-dS_dy)) / (2.0_dp * s_ij_sq + 1.0e-12_dp)
+             nu_t = nu_t * ((1.0_dp + 10.0_dp * max(0.0_dp, ri_g)) ** (-0.25_dp))
+          end if
+
+          fields%mu_t(i, j) = max(0.0_dp, rho_c * nu_t)
+       end do
+    end do
+
+    call sync_cell_scalar(mesh, fields%mu_t)
+    if (mesh%is_boundary_left)   fields%mu_t(0, :)    = fields%mu_t(1, :)
+    if (mesh%is_boundary_right)  fields%mu_t(nx+1, :) = fields%mu_t(nx, :)
+    if (mesh%is_boundary_bottom) fields%mu_t(:, 0)    = fields%mu_t(:, 1)
+    if (mesh%is_boundary_top)    fields%mu_t(:, ny+1) = fields%mu_t(:, ny)
+
+    do j = 1, ny + 1
+       do i = 1, nx + 1
+          mt_sw = fields%mu_t(i - 1, j - 1)
+          mt_se = fields%mu_t(i,     j - 1)
+          mt_nw = fields%mu_t(i - 1, j)
+          mt_ne = fields%mu_t(i,     j)
+          fields%mu_t_node(i, j) = 0.25_dp * (mt_sw + mt_se + mt_nw + mt_ne)
+       end do
+    end do
+  end subroutine update_turbulence_viscosity
 
 end module module_interface_vof

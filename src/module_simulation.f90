@@ -16,6 +16,7 @@ module module_simulation
   use module_fields
   use module_mpi_comm
   use module_interface_vof
+  use module_scalar_vsm
   use module_navier_stokes
   use module_linear_solvers
   use module_vtk_writer
@@ -24,6 +25,16 @@ module module_simulation
   include 'mpif.h'
 
   public :: simulation_t
+
+  ! Paramètres géométriques pour la fonction initiale conique P1 (évite les trampolines pile sur ARM64)
+  real(dp), save :: srot_xp0 = 0.5_dp, srot_yp0 = 0.75_dp, srot_r0 = 0.1_dp
+
+  type :: conical_peak_bessel_struve_t
+     real(dp) :: r0 = 0.1_dp
+     real(dp) :: R  = 0.5_dp
+     real(dp), allocatable :: lambda(:)
+     real(dp), allocatable :: An(:)
+  end type conical_peak_bessel_struve_t
 
   type :: simulation_t
      ! Déclaration de variable locale / paramètre de calcul
@@ -35,9 +46,13 @@ module module_simulation
      ! Déclaration de variable locale / paramètre de calcul
      type(interface_vof_t)  :: tracker
      ! Déclaration de variable locale / paramètre de calcul
-     type(navier_stokes_t)  :: ns_solver
+     type(navier_stokes_t)     :: ns_solver
      ! Déclaration de variable locale / paramètre de calcul
-     type(vtk_writer_t)     :: vtk_writer
+     type(vtk_writer_t)        :: vtk_writer
+     ! Solveur scalaire VSM-CVI couplé Navier-Stokes / VOF / Brinkman (Palier P2)
+     type(scalar_vsm_solver_t) :: scalar_vsm_solver
+     ! Solveur sédiments VSM-CVI + w_s + flux au lit (Palier P3)
+     type(scalar_vsm_solver_t) :: sediment_vsm_solver
   contains
      ! Affectation et calcul numérique
      procedure :: init => sim_init
@@ -52,6 +67,9 @@ module module_simulation
      procedure :: export_poiseuille_unsteady_results => sim_export_poiseuille_unsteady_results
      ! Affectation et calcul numérique
      procedure :: run_vortex_advection => sim_run_vortex_advection
+     procedure :: run_scalar_rotation => sim_run_scalar_rotation
+     procedure :: write_scalar_plume_diagnostics => sim_write_scalar_plume_diagnostics
+     procedure :: write_sediment_diagnostics => sim_write_sediment_diagnostics
      ! Affectation et calcul numérique
      procedure :: solve_standard_projection => sim_solve_standard_projection
   end type simulation_t
@@ -156,13 +174,41 @@ contains
     ! Appel de sous-programme modulaire
     call this%tracker%set_initial_condition(this%mesh, this%fields)
 
+    ! Initialisation optionnelle d'une vitesse uniforme initiale (ex: canal fluvial u0)
+    if (abs(this%config%ic_u) > 0.0_dp .or. abs(this%config%ic_v) > 0.0_dp) then
+       u_nx = this%mesh%nx_local + merge(1, 0, this%mesh%is_boundary_right)
+       v_ny = this%mesh%ny_local + merge(1, 0, this%mesh%is_boundary_top)
+       do j = 1, this%mesh%ny_local
+          do i = 1, u_nx
+             if (allocated(this%fields%solid_mask) .and. &
+                 (this%fields%solid_mask(i - 1, j) /= 0 .or. this%fields%solid_mask(i, j) /= 0)) then
+                this%fields%u(i, j) = 0.0_dp
+             else
+                this%fields%u(i, j) = this%config%ic_u
+             end if
+          end do
+       end do
+       do j = 1, v_ny
+          do i = 1, this%mesh%nx_local
+             if (allocated(this%fields%solid_mask) .and. &
+                 (this%fields%solid_mask(i, j - 1) /= 0 .or. this%fields%solid_mask(i, j) /= 0)) then
+                this%fields%v(i, j) = 0.0_dp
+             else
+                this%fields%v(i, j) = this%config%ic_v
+             end if
+          end do
+       end do
+       call sync_u(this%mesh, this%fields%u)
+       call sync_v(this%mesh, this%fields%v)
+    end if
+
     ! Initialisation des conditions aux limites initiales
     call apply_boundary_conditions(this%mesh, this%config, this%fields, .false.)
 
     ! Initialisation du canal amont pour profil POISEUILLE_STEP afin de garantir la continuité
-    if (this%config%bc_left%btype == BC_DIRICHLET .and. this%config%obs_enabled .and. &
-        ! Affectation et calcul numérique
-        this%config%obs_type == OBS_BOX) then
+    if (this%config%bc_left%btype == BC_DIRICHLET .and. &
+        (trim(this%config%bc_left%profile) == "POISEUILLE_STEP" .or. &
+         (this%config%obs_enabled .and. this%config%obs_type == OBS_BOX .and. this%config%obs_x0 <= 1.0e-6_dp))) then
        ! Affectation et calcul numérique
        y_step = this%config%obs_y1
        ! Affectation et calcul numérique
@@ -410,6 +456,182 @@ contains
     ! 6. Initialisation de l'exportateur VTK et diagnostics CSV
     call this%vtk_writer%init(this%mesh, this%config%output_dir, this%config%case_name)
 
+    ! 7. Initialisation du transport scalaire passif couplé (Palier P2)
+    if (this%config%scalar_transport%enabled) then
+       block
+         integer, allocatable :: act_mask(:, :)
+         type(vsm_config_t)   :: vsm_cfg_loc
+         real(dp)             :: x_c, y_c, dxp, dyp, p0_val
+         integer              :: ii, jj, nxl, nyl
+
+         nxl = this%mesh%nx_local
+         nyl = this%mesh%ny_local
+         allocate(this%fields%phi(0:nxl+1, 0:nyl+1))
+         this%fields%phi = 0.0_dp
+         allocate(act_mask(0:nxl+1, 0:nyl+1))
+         call vsm_compute_active_mask(this%mesh, this%fields, this%config%scalar_transport, &
+                                      this%config%enable_two_phase, act_mask)
+
+         do jj = 1, nyl
+            y_c = y_center(this%mesh, jj)
+            do ii = 1, nxl
+               if (act_mask(ii, jj) == 0) then
+                  this%fields%phi(ii, jj) = 0.0_dp
+               else
+                  x_c = x_center(this%mesh, ii)
+                  p0_val = 0.0_dp
+                  if (trim(this%config%scalar_transport%ic_type) == "BOX") then
+                     if (x_c >= this%config%scalar_transport%ic_x0 .and. &
+                         x_c <= this%config%scalar_transport%ic_x1 .and. &
+                         y_c >= this%config%scalar_transport%ic_y0 .and. &
+                         y_c <= this%config%scalar_transport%ic_y1) then
+                        p0_val = this%config%scalar_transport%ic_value
+                     end if
+                  else if (trim(this%config%scalar_transport%ic_type) == "DISK") then
+                     dxp = x_c - this%config%scalar_transport%ic_xc
+                     dyp = y_c - this%config%scalar_transport%ic_yc
+                     if (dxp * dxp + dyp * dyp <= this%config%scalar_transport%ic_radius**2) then
+                        p0_val = this%config%scalar_transport%ic_value
+                     end if
+                  else if (trim(this%config%scalar_transport%ic_type) == "UNIFORM") then
+                     p0_val = this%config%scalar_transport%ic_value
+                  end if
+                  this%fields%phi(ii, jj) = p0_val
+               end if
+            end do
+         end do
+         call sync_cell_scalar(this%mesh, this%fields%phi)
+         call vsm_apply_scalar_bc_cfg(this%mesh, this%config, this%fields%phi)
+
+         if (trim(this%config%scalar_transport%scheme) == "VSM_CVI" .or. &
+             trim(this%config%scalar_transport%scheme) == "VSM_BILINEAR" .or. &
+             this%config%vsm%enabled) then
+            vsm_cfg_loc = this%config%vsm
+            vsm_cfg_loc%enabled = .true.
+            call vsm_init_particles_coupled(this%scalar_vsm_solver, this%mesh, vsm_cfg_loc, &
+                                            this%config%scalar_transport, act_mask)
+         end if
+         deallocate(act_mask)
+       end block
+    end if
+
+    ! 8. Initialisation du transport de sédiments S & dépôt au lit (Palier P3)
+    if (this%config%sediment%enabled) then
+       block
+         type(scalar_transport_config_t) :: s_view
+         type(config_t)                  :: cfg_s
+         type(vsm_config_t)              :: vsm_cfg_loc
+         integer,  allocatable           :: act_mask(:, :)
+         real(dp), allocatable           :: init_num(:, :), init_den(:, :)
+         real(dp) :: x_c, y_c, dxp, dyp, s0_val, x_split, y_top, g_eff, w_p
+         integer  :: ii, jj, nxl, nyl, ip, ci, cj
+
+         nxl = this%mesh%nx_local
+         nyl = this%mesh%ny_local
+         allocate(this%fields%S(0:nxl+1, 0:nyl+1))
+         allocate(this%fields%bed_mass(0:nxl+1))
+         allocate(this%fields%obstacle_bed_mass(0:nxl+1, 0:nyl+1))
+         this%fields%S = 0.0_dp
+         this%fields%bed_mass = max(0.0_dp, this%config%sediment%initial_bed_mass)
+         this%fields%obstacle_bed_mass = 0.0_dp
+
+         call vsm_make_sediment_config_pair(this%config, this%config%sediment, s_view, cfg_s)
+         allocate(act_mask(0:nxl+1, 0:nyl+1))
+         call vsm_compute_active_mask(this%mesh, this%fields, s_view, this%config%enable_two_phase, act_mask)
+
+         do jj = 1, nyl
+            y_c = y_center(this%mesh, jj)
+            do ii = 1, nxl
+               if (act_mask(ii, jj) == 0) then
+                  this%fields%S(ii, jj) = 0.0_dp
+               else
+                  x_c = x_center(this%mesh, ii)
+                  s0_val = 0.0_dp
+                  if (trim(this%config%sediment%ic_type) == "BOX") then
+                     if (x_c >= this%config%sediment%ic_x0 .and. &
+                         x_c <= this%config%sediment%ic_x1 .and. &
+                         y_c >= this%config%sediment%ic_y0 .and. &
+                         y_c <= this%config%sediment%ic_y1) s0_val = this%config%sediment%ic_value
+                  else if (trim(this%config%sediment%ic_type) == "DISK") then
+                     dxp = x_c - this%config%sediment%ic_xc
+                     dyp = y_c - this%config%sediment%ic_yc
+                     if (dxp * dxp + dyp * dyp <= this%config%sediment%ic_radius**2) s0_val = this%config%sediment%ic_value
+                  else if (trim(this%config%sediment%ic_type) == "UNIFORM") then
+                     s0_val = this%config%sediment%ic_value
+                  else if (trim(this%config%sediment%ic_type) == "LOCK_EXCHANGE_LEFT") then
+                     x_split = merge(this%config%sediment%ic_x1, 0.5_dp * this%mesh%lx, this%config%sediment%ic_x1 > 0.0_dp)
+                     y_top   = merge(this%config%sediment%ic_y1, this%mesh%ly, this%config%sediment%ic_y1 > 0.0_dp)
+                     if (x_c <= x_split .and. y_c >= this%config%sediment%ic_y0 .and. y_c <= y_top) s0_val = this%config%sediment%ic_value
+                  else if (trim(this%config%sediment%ic_type) == "LOCK_EXCHANGE_RIGHT") then
+                     x_split = merge(this%config%sediment%ic_x0, 0.5_dp * this%mesh%lx, this%config%sediment%ic_x0 > 0.0_dp)
+                     y_top   = merge(this%config%sediment%ic_y1, this%mesh%ly, this%config%sediment%ic_y1 > 0.0_dp)
+                     if (x_c >= x_split .and. y_c >= this%config%sediment%ic_y0 .and. y_c <= y_top) s0_val = this%config%sediment%ic_value
+                  else if (trim(this%config%sediment%ic_type) == "ROUSE_INIT") then
+                     g_eff = max(1.0e-12_dp, this%config%sediment%diffusivity)
+                     s0_val = this%config%sediment%ic_value * exp(-max(0.0_dp, this%config%sediment%w_s0) * y_c / g_eff)
+                  end if
+                  this%fields%S(ii, jj) = s0_val
+               end if
+            end do
+         end do
+         call vsm_apply_scalar_bc_cfg(this%mesh, cfg_s, this%fields%S)
+         call sync_cell_scalar(this%mesh, this%fields%S)
+         call vsm_apply_scalar_bc_cfg(this%mesh, cfg_s, this%fields%S)
+
+         if (trim(this%config%sediment%scheme) == "VSM_CVI" .or. &
+             trim(this%config%sediment%scheme) == "VSM_BILINEAR" .or. &
+             this%config%vsm%enabled) then
+            vsm_cfg_loc = this%config%vsm
+            vsm_cfg_loc%enabled = .true.
+            call vsm_init_particles_sediment(this%sediment_vsm_solver, this%mesh, vsm_cfg_loc, &
+                                             this%config%sediment, act_mask)
+            if (trim(this%config%sediment%scheme) == "VSM_CVI" .or. &
+                trim(this%config%sediment%scheme) == "VSM_BILINEAR") then
+               allocate(init_num(nxl, nyl), init_den(nxl, nyl))
+               init_num = 0.0_dp
+               init_den = 0.0_dp
+               do ip = 1, this%sediment_vsm_solver%count
+                  if (.not. this%sediment_vsm_solver%particles(ip)%active) cycle
+                  ci = this%sediment_vsm_solver%particles(ip)%i_cell
+                  cj = this%sediment_vsm_solver%particles(ip)%j_cell
+                  w_p = this%sediment_vsm_solver%particles(ip)%wx * this%sediment_vsm_solver%particles(ip)%wy
+                  init_num(ci, cj) = init_num(ci, cj) + this%sediment_vsm_solver%particles(ip)%phi * w_p
+                  init_den(ci, cj) = init_den(ci, cj) + w_p
+               end do
+               do jj = 1, nyl
+                  do ii = 1, nxl
+                     if (act_mask(ii, jj) /= 0 .and. init_den(ii, jj) > 1.0e-30_dp) then
+                        this%fields%S(ii, jj) = init_num(ii, jj) / init_den(ii, jj)
+                     end if
+                  end do
+               end do
+               call vsm_apply_scalar_bc_cfg(this%mesh, cfg_s, this%fields%S)
+               call sync_cell_scalar(this%mesh, this%fields%S)
+               call vsm_apply_scalar_bc_cfg(this%mesh, cfg_s, this%fields%S)
+               deallocate(init_num, init_den)
+            end if
+         end if
+
+         if (trim(this%config%sediment%buoyancy_mode) == "FULL_DENSITY" .or. &
+             trim(this%config%sediment%viscosity_model) == "KRIEGER_DOUGHERTY") then
+            call update_physical_properties(this%fields, this%mesh, this%config)
+            call this%ns_solver%assemble_preconditioner_blocks(this%mesh, this%config, this%fields, this%config%dt)
+         end if
+         deallocate(act_mask)
+       end block
+    end if
+
+    ! 9. Initialisation optionnelle du champ LES mu_t (Palier P4)
+    if (this%config%turbulence%enabled .and. trim(this%config%mode) /= "SCALAR_ROTATION") then
+       allocate(this%fields%mu_t(0:this%mesh%nx_local+1, 0:this%mesh%ny_local+1))
+       allocate(this%fields%mu_t_node(0:this%mesh%nx_local+1, 0:this%mesh%ny_local+1))
+       this%fields%mu_t = 0.0_dp
+       this%fields%mu_t_node = 0.0_dp
+       call update_turbulence_viscosity(this%fields, this%mesh, this%config)
+       call update_physical_properties(this%fields, this%mesh, this%config)
+       call this%ns_solver%assemble_preconditioner_blocks(this%mesh, this%config, this%fields, this%config%dt)
+    end if
+
     ! Affectation et calcul numérique
     success = .true.
   end function sim_init
@@ -426,7 +648,8 @@ contains
     ! Déclaration de variable locale / paramètre de calcul
     real(dp) :: local_max_speed, global_max_speed, speed, u_val, v_val
     ! Déclaration de variable locale / paramètre de calcul
-    real(dp) :: dt_cfl, dt_sigma, rho_sum, h_min, dt_target
+    real(dp) :: dt_cfl, dt_sigma, dt_buoy, rho_sum, h_min, dt_target
+    real(dp) :: loc_smax, glob_smax, beta_s_eff, g_red
     ! Déclaration de variable locale / paramètre de calcul
     integer  :: i, j
 
@@ -440,6 +663,9 @@ contains
 
     ! Affectation et calcul numérique
     local_max_speed = 1.0e-6_dp
+    if (this%config%sediment%enabled .and. this%config%sediment%w_s0 > 0.0_dp) then
+       local_max_speed = max(local_max_speed, this%config%sediment%w_s0)
+    end if
     ! Boucle spatiale sur les cellules locales selon l'axe vertical Y (ordonnées)
     do j = 1, this%mesh%ny_local
        ! Boucle spatiale selon l'axe horizontal X (accès contigu colonne-major)
@@ -472,8 +698,27 @@ contains
        dt_sigma = sqrt((rho_sum * h_min**3) / (4.0_dp * PI * this%config%sigma))
     end if
 
+    ! 3. Critère gravitaire / flottabilité sédimentaire (Palier P3)
+    dt_buoy = 1.0e10_dp
+    if (this%config%sediment%enabled .and. trim(this%config%sediment%buoyancy_mode) /= "NONE" .and. &
+        allocated(this%fields%S)) then
+       loc_smax = 0.0_dp
+       do j = 1, this%mesh%ny_local
+          do i = 1, this%mesh%nx_local
+             loc_smax = max(loc_smax, this%fields%S(i, j))
+          end do
+       end do
+       glob_smax = max(1.0e-12_dp, global_max(this%mesh, loc_smax))
+       beta_s_eff = this%config%sediment%beta_s
+       if (beta_s_eff < 0.0_dp) beta_s_eff = (this%config%sediment%rho_s - this%config%rho1) / max(1.0e-12_dp, this%config%rho1)
+       g_red = abs(this%config%gy) * abs(beta_s_eff) * glob_smax
+       if (g_red > 1.0e-12_dp) then
+          dt_buoy = 0.5_dp * sqrt(this%mesh%dy / g_red)
+       end if
+    end if
+
     ! Affectation et calcul numérique
-    dt_target = min(dt_cfl, dt_sigma)
+    dt_target = min(dt_cfl, min(dt_sigma, dt_buoy))
     ! Affectation et calcul numérique
     dt = min(this%config%dt, dt_target)
   end function sim_compute_time_step
@@ -515,6 +760,10 @@ contains
        ! Retour à la procédure appelante
        return
     end if
+    if (trim(this%config%mode) == "SCALAR_ROTATION") then
+       call this%run_scalar_rotation()
+       return
+    end if
 
     ! Affectation et calcul numérique
     t = 0.0_dp
@@ -540,6 +789,24 @@ contains
     call this%vtk_writer%write_step(this%mesh, this%fields, step, t)
     if (this%config%use_markers .and. this%config%write_markers_vtk) then
        call write_vof_markers_vtk(this%mesh, this%config%output_dir, this%config%case_name, step)
+    end if
+    if (this%config%scalar_transport%enabled .and. this%config%vsm%write_particles_vtk .and. &
+        (trim(this%config%scalar_transport%scheme) == "VSM_CVI" .or. &
+         trim(this%config%scalar_transport%scheme) == "VSM_BILINEAR" .or. &
+         this%config%vsm%enabled)) then
+       call vsm_write_vtk(this%scalar_vsm_solver, this%mesh, this%config%output_dir, this%config%case_name, step)
+    end if
+    if (this%config%scalar_transport%enabled .and. this%config%scalar_transport%write_diagnostics) then
+       call this%write_scalar_plume_diagnostics(step, t, .true.)
+    end if
+    if (this%config%sediment%enabled .and. this%config%vsm%write_particles_vtk .and. &
+        (trim(this%config%sediment%scheme) == "VSM_CVI" .or. &
+         trim(this%config%sediment%scheme) == "VSM_BILINEAR" .or. &
+         this%config%vsm%enabled)) then
+       call vsm_write_vtk(this%sediment_vsm_solver, this%mesh, this%config%output_dir, trim(this%config%case_name) // "_sed", step)
+    end if
+    if (this%config%sediment%enabled .and. this%config%sediment%write_diagnostics) then
+       call this%write_sediment_diagnostics(step, t, .true.)
     end if
     ! Appel de sous-programme modulaire
     call this%vtk_writer%write_diagnostics(this%mesh, this%fields, step, t, this%config%dt)
@@ -610,6 +877,13 @@ contains
           ! Actualisation des conditions aux limites
           call apply_velocity_bc(this%fields, this%mesh, this%config, .false.)
           call apply_vof_bc(this%fields, this%mesh, this%config)
+       end if
+
+       ! Étape 2.5 : Mise à jour LES mu_t et mu_eff = mu_lam + mu_t (Palier P4)
+       if (this%config%turbulence%enabled) then
+          call update_turbulence_viscosity(this%fields, this%mesh, this%config)
+          call update_physical_properties(this%fields, this%mesh, this%config, &
+               skip_rho_update=((.not. this%config%enable_two_phase) .and. this%config%compressible))
        end if
 
        ! 1.9 Calcul du paramètre de pénalité adaptatif r(t, M) (Vincent et al. 2004, Éq. 14 / C-AAL)
@@ -695,6 +969,27 @@ contains
                skip_rho_update=((.not. this%config%enable_two_phase) .and. this%config%enable_ssp_rk3_momentum))
        end if
 
+       ! 7.8 Transport scalaire générique / polluant couplé (Palier P2)
+       if (this%config%scalar_transport%enabled) then
+          call vsm_step_coupled(this%scalar_vsm_solver, this%mesh, this%config%vsm, &
+                                this%config%scalar_transport, this%config, &
+                                this%fields%u_old, this%fields%v_old, this%fields, t, dt, &
+                                this%fields%phi, this%config%turbulence)
+       end if
+
+       ! 7.9 Transport sédimentaire actif avec vitesse de chute w_s et flux au lit (Palier P3)
+       if (this%config%sediment%enabled) then
+          call vsm_step_sediment(this%sediment_vsm_solver, this%mesh, this%config%vsm, &
+                                 this%config%sediment, this%config, &
+                                 this%fields%u_old, this%fields%v_old, this%fields, t, dt, &
+                                 this%fields%S, this%config%turbulence)
+          if ((.not. this%config%compressible) .and. &
+              (trim(this%config%sediment%buoyancy_mode) == "FULL_DENSITY" .or. &
+               trim(this%config%sediment%viscosity_model) == "KRIEGER_DOUGHERTY")) then
+             call update_physical_properties(this%fields, this%mesh, this%config)
+          end if
+       end if
+
        ! Affectation et calcul numérique
        t = t + dt
 
@@ -776,6 +1071,16 @@ contains
           ! Appel de sous-programme modulaire
           call this%vtk_writer%write_diagnostics(this%mesh, this%fields, step, t, dt)
        end if
+       if (this%config%scalar_transport%enabled .and. this%config%scalar_transport%write_diagnostics .and. &
+           ((this%config%log_interval > 0 .and. mod(step, this%config%log_interval) == 0) .or. &
+            t >= this%config%t_final - 1.0e-10_dp * (abs(this%config%t_final) + 1.0_dp))) then
+          call this%write_scalar_plume_diagnostics(step, t, .false.)
+       end if
+       if (this%config%sediment%enabled .and. this%config%sediment%write_diagnostics .and. &
+           ((this%config%log_interval > 0 .and. mod(step, this%config%log_interval) == 0) .or. &
+            t >= this%config%t_final - 1.0e-10_dp * (abs(this%config%t_final) + 1.0_dp))) then
+          call this%write_sediment_diagnostics(step, t, .false.)
+       end if
 
        ! Export des fichiers VTK
        if (mod(step, this%config%vtk_interval) == 0 .or. t >= this%config%t_final - 1.0e-10_dp * (abs(this%config%t_final) + 1.0_dp)) then
@@ -784,11 +1089,25 @@ contains
           if (this%config%use_markers .and. this%config%write_markers_vtk) then
              call write_vof_markers_vtk(this%mesh, this%config%output_dir, this%config%case_name, step)
           end if
+          if (this%config%scalar_transport%enabled .and. this%config%vsm%write_particles_vtk .and. &
+              (trim(this%config%scalar_transport%scheme) == "VSM_CVI" .or. &
+               trim(this%config%scalar_transport%scheme) == "VSM_BILINEAR" .or. &
+               this%config%vsm%enabled)) then
+             call vsm_write_vtk(this%scalar_vsm_solver, this%mesh, this%config%output_dir, this%config%case_name, step)
+          end if
+          if (this%config%sediment%enabled .and. this%config%vsm%write_particles_vtk .and. &
+              (trim(this%config%sediment%scheme) == "VSM_CVI" .or. &
+               trim(this%config%sediment%scheme) == "VSM_BILINEAR" .or. &
+               this%config%vsm%enabled)) then
+             call vsm_write_vtk(this%sediment_vsm_solver, this%mesh, this%config%output_dir, trim(this%config%case_name) // "_sed", step)
+          end if
        end if
     end do
 
     ! Appel de sous-programme modulaire
     call this%vtk_writer%finalize()
+    if (this%config%scalar_transport%enabled) call vsm_free(this%scalar_vsm_solver)
+    if (this%config%sediment%enabled) call vsm_free(this%sediment_vsm_solver)
 
     call cpu_time(end_cpu)
     elapsed_cpu = end_cpu - start_cpu
@@ -2843,5 +3162,769 @@ contains
     real(dp), intent(in)         :: x(nx, ny)
     global_norm2_2d = sqrt(global_dot_product_2d(mesh, x, x, nx, ny))
   end function global_norm2_2d
+
+  !=============================================================================
+  ! Fonctions analytiques P1 : Struve H0/H1 + série de Bessel-Struve du pic conique
+  !=============================================================================
+  pure function conical_ic_eval(x, y) result(val)
+    real(dp), intent(in) :: x, y
+    real(dp) :: val, r
+    r = hypot(x - srot_xp0, y - srot_yp0)
+    if (r < srot_r0) then
+       val = (srot_r0 - r) / srot_r0
+    else
+       val = 0.0_dp
+    end if
+  end function conical_ic_eval
+
+  pure subroutine struve_h0_h1(x, h0, h1)
+    real(dp), intent(in)  :: x
+    real(dp), intent(out) :: h0, h1
+    integer  :: k
+    real(dp) :: x2, t0, s0, den, t1, s1, d1, d2, inv_x2, term0, sum0, c, nxt, sum1, term1, c1, c2
+
+    if (x <= 0.0_dp) then
+       h0 = 0.0_dp
+       h1 = 0.0_dp
+       return
+    end if
+
+    if (x <= 18.0_dp) then
+       x2 = x * x
+       t0 = (2.0_dp / PI) * x
+       s0 = t0
+       do k = 1, 199
+          den = real(2 * k + 1, dp)
+          t0 = -t0 * x2 / (den * den)
+          s0 = s0 + t0
+          if (abs(t0) <= 1.0e-16_dp * abs(s0)) exit
+       end do
+
+       t1 = (2.0_dp / (3.0_dp * PI)) * x2
+       s1 = t1
+       do k = 1, 199
+          d1 = real(2 * k + 1, dp)
+          d2 = real(2 * k + 3, dp)
+          t1 = -t1 * x2 / (d1 * d2)
+          s1 = s1 + t1
+          if (abs(t1) <= 1.0e-16_dp * abs(s1)) exit
+       end do
+       h0 = s0
+       h1 = s1
+    else
+       inv_x2 = 1.0_dp / (x * x)
+       term0 = 1.0_dp / x
+       sum0 = term0
+       do k = 1, 24
+          c = real(2 * k - 1, dp)
+          nxt = -term0 * (c * c) * inv_x2
+          if (abs(nxt) > abs(term0)) exit
+          term0 = nxt
+          sum0 = sum0 + term0
+          if (abs(term0) < 1.0e-16_dp) exit
+       end do
+       h0 = bessel_y0(x) + (2.0_dp / PI) * sum0
+
+       sum1 = 1.0_dp
+       term1 = inv_x2
+       sum1 = sum1 + term1
+       do k = 2, 24
+          c1 = real(2 * k - 1, dp)
+          c2 = real(2 * k - 3, dp)
+          nxt = -term1 * c1 * c2 * inv_x2
+          if (abs(nxt) > abs(term1)) exit
+          term1 = nxt
+          sum1 = sum1 + term1
+          if (abs(term1) < 1.0e-16_dp) exit
+       end do
+       h1 = bessel_y1(x) + (2.0_dp / PI) * sum1
+    end if
+  end subroutine struve_h0_h1
+
+  subroutine init_bessel_struve(exact_sol, peak_r, dom_r, n_modes)
+    type(conical_peak_bessel_struve_t), intent(inout) :: exact_sol
+    real(dp), intent(in) :: peak_r, dom_r
+    integer,  intent(in) :: n_modes
+
+    integer  :: n, it
+    real(dp) :: beta, alpha, j0v, j1v, step_nr, ln, x0, j0_x0, j1_x0, j1_R, denom, h0, h1
+    real(dp) :: term1, bracket, term2
+
+    exact_sol%r0 = peak_r
+    exact_sol%R  = dom_r
+    if (allocated(exact_sol%lambda)) deallocate(exact_sol%lambda)
+    if (allocated(exact_sol%An))     deallocate(exact_sol%An)
+    allocate(exact_sol%lambda(n_modes), exact_sol%An(n_modes))
+
+    do n = 1, n_modes
+       beta = (real(n, dp) - 0.25_dp) * PI
+       alpha = beta + 1.0_dp / (8.0_dp * beta) - 31.0_dp / (384.0_dp * beta * beta * beta)
+       do it = 1, 10
+          j0v = bessel_j0(alpha)
+          j1v = bessel_j1(alpha)
+          step_nr = j0v / j1v
+          alpha = alpha + step_nr
+          if (abs(step_nr) < 1.0e-15_dp * alpha) exit
+       end do
+       ln = alpha / dom_r
+       exact_sol%lambda(n) = ln
+
+       x0 = ln * peak_r
+       j0_x0 = bessel_j0(x0)
+       j1_x0 = bessel_j1(x0)
+       j1_R  = bessel_j1(alpha)
+       denom = dom_r * dom_r * j1_R * j1_R
+
+       call struve_h0_h1(x0, h0, h1)
+       term1 = (2.0_dp * peak_r * j1_x0) / (ln * denom)
+       bracket = x0 * x0 * j1_x0 - 0.5_dp * PI * x0 * (h0 * j1_x0 - h1 * j0_x0)
+       term2 = (2.0_dp * bracket) / (peak_r * denom * ln * ln * ln)
+       exact_sol%An(n) = term1 - term2
+    end do
+  end subroutine init_bessel_struve
+
+  pure function eval_bessel_struve(exact_sol, r, gamma, t) result(val)
+    type(conical_peak_bessel_struve_t), intent(in) :: exact_sol
+    real(dp), intent(in) :: r, gamma, t
+    real(dp) :: val, ln, decay
+    integer  :: n, nm
+
+    if (r >= exact_sol%R) then
+       val = 0.0_dp
+       return
+    end if
+    val = 0.0_dp
+    nm = size(exact_sol%lambda)
+    do n = 1, nm
+       ln = exact_sol%lambda(n)
+       decay = exp(-ln * ln * gamma * t)
+       if (decay < 1.0e-18_dp .and. n > 21) exit
+       val = val + exact_sol%An(n) * bessel_j0(ln * r) * decay
+    end do
+  end function eval_bessel_struve
+
+  !=============================================================================
+  ! Pilote du benchmark P1 : pic conique en rotation solide (Bessel-Struve)
+  !=============================================================================
+  subroutine sim_run_scalar_rotation(this)
+    class(simulation_t), intent(inout) :: this
+
+    real(dp) :: omega, xc_rot, yc_rot, xp0, yp0, r0, gamma, T_period, dt, t
+    real(dp) :: y_c, x_c, cell_vol, loc_mass_init, global_mass_init
+    real(dp) :: loc_l1, loc_l2, loc_linf, loc_ref_l1, loc_ref_l2, loc_mass_final
+    real(dp) :: loc_phi_min, loc_phi_max, loc_ref_max, loc_cells, ph, ex, diff
+    real(dp) :: glob_l1, glob_l2, glob_linf, glob_ref_l1, glob_ref_l2, glob_mass_final
+    real(dp) :: glob_cells, glob_phi_max, glob_ref_max, glob_phi_min
+    real(dp) :: err_l1, err_l2, rel_l1, rel_l2, mass_cons, peak_ratio
+    real(dp) :: glob_particles, glob_reseed_ops, wtime0, wtime1, cpu_sec
+    integer  :: nx_loc, ny_loc, u_nx, v_ny, i, j, step, p, err_unit, io_stat
+    integer(8) :: total_reseeding_ops
+    logical  :: use_vsm, write_vtk_now
+    character(len=32)  :: sch
+    character(len=512) :: err_file
+    type(vsm_config_t)                 :: vsm_cfg
+    type(scalar_vsm_solver_t)          :: vsm_solver
+    type(conical_peak_bessel_struve_t) :: exact_sol
+
+    omega    = this%config%scalar_rotation%omega
+    xc_rot   = this%config%scalar_rotation%rot_center_x
+    yc_rot   = this%config%scalar_rotation%rot_center_y
+    xp0      = this%config%scalar_rotation%peak_center_x
+    yp0      = this%config%scalar_rotation%peak_center_y
+    r0       = this%config%scalar_rotation%peak_radius
+    gamma    = this%config%scalar_rotation%diffusivity
+    sch      = this%config%scalar_rotation%scheme
+    T_period = merge(this%config%t_final, 2.0_dp * PI / abs(omega), this%config%t_final > 0.0_dp)
+    dt       = this%config%dt
+
+    srot_xp0 = xp0
+    srot_yp0 = yp0
+    srot_r0  = r0
+
+    if (this%mesh%rank == 0) then
+       write(*, '(A)') ""
+       write(*, '(A)') "========================================================"
+       write(*, '(A)') "  VERIFICATION P1 FORTRAN : PIC CONIQUE EN ROTATION SOLIDE"
+       write(*, '(A,A,A,I0,A,I0)') "  Schema  : ", trim(sch), " | Grille : ", this%config%nx, " x ", this%config%ny
+       write(*, '(A,ES10.3,A,F8.4,A,ES10.3,A)') "  Gamma   : ", gamma, " m^2/s | T = ", T_period, " s | dt = ", dt, " s"
+       write(*, '(A)') "========================================================"
+    end if
+
+    nx_loc = this%mesh%nx_local
+    ny_loc = this%mesh%ny_local
+
+    ! 1. Champ de vitesse analytique solénoïdal en rotation solide sur grille MAC
+    u_nx = nx_loc + merge(1, 0, this%mesh%is_boundary_right)
+    v_ny = ny_loc + merge(1, 0, this%mesh%is_boundary_top)
+    this%fields%u = 0.0_dp
+    this%fields%v = 0.0_dp
+    do j = 0, ny_loc + 1
+       y_c = y_center(this%mesh, j)
+       do i = 0, u_nx
+          this%fields%u(i, j) = -omega * (y_c - yc_rot)
+       end do
+    end do
+    do j = 0, v_ny
+       do i = 0, nx_loc + 1
+          x_c = x_center(this%mesh, i)
+          this%fields%v(i, j) = omega * (x_c - xc_rot)
+       end do
+    end do
+    call sync_u(this%mesh, this%fields%u)
+    call sync_v(this%mesh, this%fields%v)
+    this%fields%rho = 1.0_dp
+
+    ! 2. Préparation solution analytique Bessel-Struve et condition initiale conique
+    call init_bessel_struve(exact_sol, r0, this%config%scalar_rotation%dom_radius, &
+                            max(50, this%config%scalar_rotation%bessel_modes))
+
+    if (.not. allocated(this%fields%phi_exact)) allocate(this%fields%phi_exact(0:nx_loc+1, 0:ny_loc+1))
+    if (.not. allocated(this%fields%phi_err))   allocate(this%fields%phi_err(0:nx_loc+1, 0:ny_loc+1))
+    this%fields%phi_exact = 0.0_dp
+    this%fields%phi_err   = 0.0_dp
+
+    this%fields%T = 0.0_dp
+    do j = 1, ny_loc
+       do i = 1, nx_loc
+          this%fields%T(i, j) = conical_ic_eval(x_center(this%mesh, i), y_center(this%mesh, j))
+       end do
+    end do
+    call sync_cell_scalar(this%mesh, this%fields%T)
+    call vsm_apply_scalar_bc(this%mesh, this%config, this%fields%T)
+    call update_exact_fields_sub(0.0_dp)
+
+    ! 3. Initialisation du solveur choisi
+    use_vsm = (trim(sch) == "VSM_CVI" .or. trim(sch) == "VSM_BILINEAR" .or. this%config%vsm%enabled)
+    vsm_cfg = this%config%vsm
+    if (trim(sch) == "VSM_BILINEAR") then
+       vsm_cfg%enabled = .true.
+       vsm_cfg%advection_scheme = "BILINEAR_RK2"
+    else if (trim(sch) == "VSM_CVI") then
+       vsm_cfg%enabled = .true.
+       vsm_cfg%advection_scheme = "CVI_RK2"
+    end if
+
+    if (use_vsm) then
+       call vsm_init_particles(vsm_solver, this%mesh, vsm_cfg, conical_ic_eval)
+    end if
+
+    if (trim(sch) == "SOLVE_ENERGY") then
+       this%config%enable_energy = .true.
+       this%config%Cp = 1.0_dp
+       this%config%k_thermal = gamma
+    end if
+
+    ! Calcul masse initiale
+    cell_vol = this%mesh%dx * this%mesh%dy
+    loc_mass_init = 0.0_dp
+    if (use_vsm) then
+       do p = 1, vsm_solver%count
+          if (vsm_solver%particles(p)%active) then
+             loc_mass_init = loc_mass_init + vsm_solver%particles(p)%phi * &
+                             vsm_solver%particles(p)%wx * vsm_solver%particles(p)%wy
+          end if
+       end do
+    else
+       do j = 1, ny_loc
+          do i = 1, nx_loc
+             loc_mass_init = loc_mass_init + this%fields%T(i, j) * cell_vol
+          end do
+       end do
+    end if
+    global_mass_init = global_sum(this%mesh, loc_mass_init)
+
+    call this%vtk_writer%write_step(this%mesh, this%fields, 0, 0.0_dp)
+    if (use_vsm .and. vsm_cfg%write_particles_vtk) then
+       call vsm_write_vtk(vsm_solver, this%mesh, this%config%output_dir, this%config%case_name, 0)
+    end if
+
+    t = 0.0_dp
+    step = 0
+    total_reseeding_ops = 0
+    wtime0 = MPI_Wtime()
+
+    do while (t < T_period - 1.0e-12_dp)
+       step = step + 1
+       if (t + dt > T_period) dt = T_period - t
+
+       if (use_vsm) then
+          call vsm_step(vsm_solver, this%mesh, vsm_cfg, this%config, &
+                        this%fields%u, this%fields%v, this%fields%u, this%fields%v, &
+                        gamma, dt, this%fields%T)
+          total_reseeding_ops = total_reseeding_ops + vsm_solver%last_reseeding_ops
+       else if (trim(sch) == "SOLVE_ENERGY") then
+          call this%ns_solver%solve_energy(this%mesh, this%config, this%fields, dt)
+       else
+          call vsm_solve_eulerian_ade(this%mesh, this%config, this%fields, gamma, dt, sch, this%fields%T)
+       end if
+
+       t = t + dt
+
+       write_vtk_now = (this%config%vtk_interval > 0 .and. mod(step, this%config%vtk_interval) == 0) .or. &
+                       (t >= T_period - 1.0e-12_dp)
+       if (write_vtk_now) then
+          call update_exact_fields_sub(t)
+          call this%vtk_writer%write_step(this%mesh, this%fields, step, t)
+          if (use_vsm .and. vsm_cfg%write_particles_vtk) then
+             call vsm_write_vtk(vsm_solver, this%mesh, this%config%output_dir, this%config%case_name, step)
+          end if
+       end if
+
+       if (this%mesh%rank == 0 .and. this%config%log_interval > 0 .and. &
+           (mod(step, this%config%log_interval) == 0 .or. t >= T_period - 1.0e-12_dp)) then
+          write(*, '(A,I0,A,F10.4,A,F10.4,A)') "  [ScalarRot] Pas ", step, " | t = ", t, " s / ", T_period, " s"
+       end if
+    end do
+
+    wtime1 = MPI_Wtime()
+    cpu_sec = wtime1 - wtime0
+
+    call update_exact_fields_sub(t)
+
+    loc_l1 = 0.0_dp; loc_l2 = 0.0_dp; loc_linf = 0.0_dp
+    loc_ref_l1 = 0.0_dp; loc_ref_l2 = 0.0_dp; loc_mass_final = 0.0_dp
+    loc_phi_min = huge(1.0_dp); loc_phi_max = -huge(1.0_dp); loc_ref_max = -huge(1.0_dp)
+    loc_cells = real(nx_loc * ny_loc, dp)
+
+    do j = 1, ny_loc
+       do i = 1, nx_loc
+          ph = this%fields%T(i, j)
+          ex = this%fields%phi_exact(i, j)
+          diff = abs(ph - ex)
+          loc_l1 = loc_l1 + diff
+          loc_l2 = loc_l2 + diff * diff
+          if (diff > loc_linf) loc_linf = diff
+          loc_ref_l1 = loc_ref_l1 + abs(ex)
+          loc_ref_l2 = loc_ref_l2 + ex * ex
+          loc_mass_final = loc_mass_final + ph * cell_vol
+          if (ph < loc_phi_min) loc_phi_min = ph
+          if (ph > loc_phi_max) loc_phi_max = ph
+          if (ex > loc_ref_max) loc_ref_max = ex
+       end do
+    end do
+
+    glob_l1         = global_sum(this%mesh, loc_l1)
+    glob_l2         = global_sum(this%mesh, loc_l2)
+    glob_linf       = global_max(this%mesh, loc_linf)
+    glob_ref_l1     = global_sum(this%mesh, loc_ref_l1)
+    glob_ref_l2     = global_sum(this%mesh, loc_ref_l2)
+    glob_mass_final = global_sum(this%mesh, loc_mass_final)
+    glob_cells      = global_sum(this%mesh, loc_cells)
+    glob_phi_max    = global_max(this%mesh, loc_phi_max)
+    glob_ref_max    = global_max(this%mesh, loc_ref_max)
+    glob_phi_min    = -global_max(this%mesh, -loc_phi_min)
+    glob_particles  = merge(global_sum(this%mesh, real(vsm_solver%count, dp)), 0.0_dp, use_vsm)
+    glob_reseed_ops = merge(global_sum(this%mesh, real(total_reseeding_ops, dp)), 0.0_dp, use_vsm)
+
+    err_l1     = glob_l1 / glob_cells
+    err_l2     = sqrt(glob_l2 / glob_cells)
+    rel_l1     = merge(glob_l1 / glob_ref_l1, 0.0_dp, glob_ref_l1 > 1.0e-30_dp)
+    rel_l2     = merge(sqrt(glob_l2 / glob_ref_l2), 0.0_dp, glob_ref_l2 > 1.0e-30_dp)
+    mass_cons  = merge(glob_mass_final / global_mass_init, 1.0_dp, global_mass_init > 1.0e-30_dp)
+    peak_ratio = merge(glob_phi_max / glob_ref_max, 1.0_dp, glob_ref_max > 1.0e-30_dp)
+
+    if (this%mesh%rank == 0) then
+       write(*, '(A)') ""
+       write(*, '(A)') ">>> RESULTAT DU BENCHMARK P1 FORTRAN : PIC CONIQUE EN ROTATION SOLIDE <<<"
+       write(*, '(A,A)')       "  Schema             : ", trim(sch)
+       write(*, '(A,I0,A,I0)') "  Maillage           : ", this%config%nx, " x ", this%config%ny
+       write(*, '(A,ES11.3,A)')"  Gamma              : ", gamma, " m^2/s"
+       write(*, '(A,ES12.5,A,ES12.5,A)') "  Erreur L1 (glob)   : ", err_l1, " (rel: ", rel_l1, ")"
+       write(*, '(A,ES12.5,A,ES12.5,A)') "  Erreur L2 (glob)   : ", err_l2, " (rel: ", rel_l2, ")"
+       write(*, '(A,ES12.5)')  "  Erreur Linf        : ", glob_linf
+       write(*, '(A,F10.6,A,F10.6,A,F10.6,A,F7.2,A)') &
+            "  Phi min / max      : ", glob_phi_min, " / ", glob_phi_max, &
+            " (ref max = ", glob_ref_max, ", ratio = ", 100.0_dp * peak_ratio, " %)"
+       write(*, '(A,F11.6,A)') "  Conservation Masse : ", 100.0_dp * mass_cons, " %"
+       write(*, '(A,F8.3,A)')  "  Temps CPU          : ", cpu_sec, " s"
+       write(*, '(A)') "========================================================"
+
+       call execute_command_line("mkdir -p " // trim(this%config%output_dir), wait=.true.)
+       err_file = trim(this%config%output_dir) // "/scalar_rotation_error.csv"
+       open(newunit=err_unit, file=trim(err_file), status="replace", action="write", iostat=io_stat)
+       if (io_stat == 0) then
+          write(err_unit, '(A)') "nx,ny,dt,T,gamma,scheme,ppdpc,advection,splitting,diffusion_time,reseeding," // &
+                                 "err_l1,err_l2,err_linf,rel_l1,rel_l2,phi_min,phi_max,phi_ref_max,peak_ratio," // &
+                                 "mass_init,mass_final,mass_conservation,particles,reseeding_ops,cpu_time"
+          write(err_unit, '(I0,",",I0,",",ES23.16,",",ES23.16,",",ES23.16,",",A,",",I0,",",A,",",A,",",A,",",A,' // &
+                          '12(",",ES23.16),",",I0,",",I0,",",ES23.16)') &
+               this%config%nx, this%config%ny, dt, T_period, gamma, &
+               trim(sch), vsm_cfg%ppdpc, trim(vsm_cfg%advection_scheme), &
+               trim(vsm_cfg%time_splitting), trim(vsm_cfg%diffusion_time), trim(vsm_cfg%reseeding_mode), &
+               err_l1, err_l2, glob_linf, rel_l1, rel_l2, &
+               glob_phi_min, glob_phi_max, glob_ref_max, peak_ratio, &
+               global_mass_init, glob_mass_final, mass_cons, &
+               nint(glob_particles, kind=8), nint(glob_reseed_ops, kind=8), cpu_sec
+          close(err_unit)
+       end if
+    end if
+
+    call this%vtk_writer%finalize()
+    if (use_vsm) call vsm_free(vsm_solver)
+    if (allocated(exact_sol%lambda)) deallocate(exact_sol%lambda)
+    if (allocated(exact_sol%An))     deallocate(exact_sol%An)
+
+  contains
+
+    subroutine update_exact_fields_sub(t_eval)
+      real(dp), intent(in) :: t_eval
+      real(dp) :: c_t, s_t, dxp, dyp, x_p, y_p, x, y, r, p_ex
+      integer  :: ii, jj
+
+      c_t = cos(omega * t_eval)
+      s_t = sin(omega * t_eval)
+      dxp = xp0 - xc_rot
+      dyp = yp0 - yc_rot
+      x_p = xc_rot + dxp * c_t - dyp * s_t
+      y_p = yc_rot + dxp * s_t + dyp * c_t
+
+      do jj = 1, ny_loc
+         y = y_center(this%mesh, jj)
+         do ii = 1, nx_loc
+            x = x_center(this%mesh, ii)
+            r = hypot(x - x_p, y - y_p)
+            if (t_eval <= 1.0e-14_dp .or. gamma <= 0.0_dp) then
+               p_ex = merge((r0 - r) / r0, 0.0_dp, r < r0)
+            else
+               p_ex = eval_bessel_struve(exact_sol, r, gamma, t_eval)
+            end if
+            this%fields%phi_exact(ii, jj) = p_ex
+            this%fields%phi_err(ii, jj)   = abs(this%fields%T(ii, jj) - p_ex)
+         end do
+      end do
+    end subroutine update_exact_fields_sub
+
+  end subroutine sim_run_scalar_rotation
+
+  !-----------------------------------------------------------------------------
+  ! Diagnostics CSV du panache scalaire couplé P2 (scalar_plume_diagnostics.csv)
+  !-----------------------------------------------------------------------------
+  subroutine sim_write_scalar_plume_diagnostics(this, step, t_cur, init_header)
+    class(simulation_t), intent(in) :: this
+    integer,             intent(in) :: step
+    real(dp),            intent(in) :: t_cur
+    logical,             intent(in) :: init_header
+
+    integer  :: nx, ny, i, j, s, n_stn, u_csv, io_stat
+    real(dp) :: dvol, xc, yc, ph, m
+    real(dp) :: loc_mw, loc_la, loc_ls, loc_mx, loc_my, loc_mx2, loc_my2, loc_pmin, loc_pmax
+    real(dp) :: glob_mw, glob_la, glob_ls, glob_mx, glob_my, glob_mx2, glob_my2, glob_pmin, glob_pmax
+    real(dp) :: glob_np, gn, gd, xc_g, yc_g, sig_x, sig_y
+    integer,  allocatable :: act_mask(:, :)
+    real(dp), allocatable :: stn_num(:), stn_den(:), g_stn(:)
+    character(len=512) :: fn
+    character(len=64)  :: sbuf
+
+    if (.not. this%config%scalar_transport%enabled .or. .not. allocated(this%fields%phi)) return
+
+    nx = this%mesh%nx_local
+    ny = this%mesh%ny_local
+    dvol = this%mesh%dx * this%mesh%dy
+    allocate(act_mask(0:nx+1, 0:ny+1))
+    call vsm_compute_active_mask(this%mesh, this%fields, this%config%scalar_transport, &
+                                 this%config%enable_two_phase, act_mask)
+
+    n_stn = 0
+    if (allocated(this%config%scalar_transport%station_x)) n_stn = size(this%config%scalar_transport%station_x)
+    allocate(stn_num(max(1, n_stn)), stn_den(max(1, n_stn)), g_stn(max(1, n_stn)))
+    stn_num = 0.0_dp
+    stn_den = 0.0_dp
+    g_stn   = 0.0_dp
+
+    loc_mw = 0.0_dp; loc_la = 0.0_dp; loc_ls = 0.0_dp
+    loc_mx = 0.0_dp; loc_my = 0.0_dp; loc_mx2 = 0.0_dp; loc_my2 = 0.0_dp
+    loc_pmin = huge(1.0_dp)
+    loc_pmax = -huge(1.0_dp)
+
+    do j = 1, ny
+       yc = y_center(this%mesh, j)
+       do i = 1, nx
+          xc = x_center(this%mesh, i)
+          ph = this%fields%phi(i, j)
+          if (allocated(this%fields%solid_mask) .and. this%fields%solid_mask(i, j) /= 0) then
+             loc_ls = loc_ls + abs(ph) * dvol
+          else if (this%config%enable_two_phase .and. this%config%scalar_transport%phase_confined .and. &
+                   this%fields%C(i, j) < this%config%scalar_transport%water_threshold) then
+             loc_la = loc_la + abs(ph) * dvol
+          end if
+          if (act_mask(i, j) /= 0) then
+             m = ph * dvol
+             loc_mw = loc_mw + m
+             loc_mx = loc_mx + m * xc
+             loc_my = loc_my + m * yc
+             loc_mx2 = loc_mx2 + m * xc * xc
+             loc_my2 = loc_my2 + m * yc * yc
+             if (ph < loc_pmin) loc_pmin = ph
+             if (ph > loc_pmax) loc_pmax = ph
+             do s = 1, n_stn
+                if (this%config%scalar_transport%station_x(s) >= x_face(this%mesh, i) .and. &
+                    this%config%scalar_transport%station_x(s) <  x_face(this%mesh, i + 1)) then
+                   stn_num(s) = stn_num(s) + ph * this%mesh%dy
+                   stn_den(s) = stn_den(s) + this%mesh%dy
+                end if
+             end do
+          end if
+       end do
+    end do
+
+    glob_mw   = global_sum(this%mesh, loc_mw)
+    glob_la   = global_sum(this%mesh, loc_la)
+    glob_ls   = global_sum(this%mesh, loc_ls)
+    glob_mx   = global_sum(this%mesh, loc_mx)
+    glob_my   = global_sum(this%mesh, loc_my)
+    glob_mx2  = global_sum(this%mesh, loc_mx2)
+    glob_my2  = global_sum(this%mesh, loc_my2)
+    glob_pmax = global_max(this%mesh, loc_pmax)
+    glob_pmin = -global_max(this%mesh, -loc_pmin)
+    glob_np   = global_sum(this%mesh, real(this%scalar_vsm_solver%count, dp))
+
+    do s = 1, n_stn
+       gn = global_sum(this%mesh, stn_num(s))
+       gd = global_sum(this%mesh, stn_den(s))
+       g_stn(s) = merge(gn / gd, 0.0_dp, gd > 1.0e-30_dp)
+    end do
+
+    if (glob_pmax < glob_pmin) then
+       glob_pmin = 0.0_dp
+       glob_pmax = 0.0_dp
+    end if
+    if (abs(glob_mw) > 1.0e-30_dp) then
+       xc_g  = glob_mx / glob_mw
+       yc_g  = glob_my / glob_mw
+       sig_x = sqrt(max(0.0_dp, glob_mx2 / glob_mw - xc_g * xc_g))
+       sig_y = sqrt(max(0.0_dp, glob_my2 / glob_mw - yc_g * yc_g))
+    else
+       xc_g = 0.0_dp; yc_g = 0.0_dp; sig_x = 0.0_dp; sig_y = 0.0_dp
+    end if
+
+    if (this%mesh%rank == 0) then
+       fn = trim(this%config%output_dir) // "/scalar_plume_diagnostics.csv"
+       if (init_header) then
+          open(newunit=u_csv, file=trim(fn), status="replace", action="write", iostat=io_stat)
+       else
+          open(newunit=u_csv, file=trim(fn), status="old", position="append", action="write", iostat=io_stat)
+       end if
+       if (io_stat == 0) then
+          if (init_header) then
+             write(u_csv, '(A)', advance='no') &
+               "step,t,mass_water,mass_air_leak,mass_solid_leak,phi_min,phi_max,plume_xc,plume_yc,sigma_x,sigma_y,particles"
+             do s = 1, n_stn
+                write(u_csv, '(A,I0)', advance='no') ",c_station_", s
+             end do
+             write(u_csv, *)
+          end if
+          write(u_csv, '(I0)', advance='no') step
+          call write_csv_real(u_csv, t_cur)
+          call write_csv_real(u_csv, glob_mw)
+          call write_csv_real(u_csv, glob_la)
+          call write_csv_real(u_csv, glob_ls)
+          call write_csv_real(u_csv, glob_pmin)
+          call write_csv_real(u_csv, glob_pmax)
+          call write_csv_real(u_csv, xc_g)
+          call write_csv_real(u_csv, yc_g)
+          call write_csv_real(u_csv, sig_x)
+          call write_csv_real(u_csv, sig_y)
+          write(u_csv, '(A,I0)', advance='no') ",", nint(glob_np, kind=8)
+          do s = 1, n_stn
+             call write_csv_real(u_csv, g_stn(s))
+          end do
+          write(u_csv, *)
+          close(u_csv)
+       end if
+    end if
+
+    deallocate(act_mask, stn_num, stn_den, g_stn)
+
+  contains
+
+    subroutine write_csv_real(unit_no, val)
+      integer,  intent(in) :: unit_no
+      real(dp), intent(in) :: val
+      write(sbuf, '(ES20.10E3)') val
+      write(unit_no, '(A,A)', advance='no') ",", trim(adjustl(sbuf))
+    end subroutine write_csv_real
+
+  end subroutine sim_write_scalar_plume_diagnostics
+
+  subroutine sim_write_sediment_diagnostics(this, step, t_cur, init_header)
+    class(simulation_t), intent(in) :: this
+    integer,             intent(in) :: step
+    real(dp),            intent(in) :: t_cur
+    logical,             intent(in) :: init_header
+
+    type(scalar_transport_config_t) :: s_view
+    type(config_t)                  :: cfg_s
+    integer  :: nx, ny, i, j, s, n_stn, u_csv, io_stat
+    real(dp) :: dx, dy, dvol, xc, yc, sv, m, beta_s_eff, s_thresh, c_frac, uc, vc
+    real(dp) :: loc_msusp, loc_mdep, loc_la, loc_ls, loc_mx, loc_mz, loc_ep_pot, loc_ep_kin
+    real(dp) :: loc_smin, loc_smax, loc_front_x
+    real(dp) :: glob_msusp, glob_mdep, glob_mtot, glob_la, glob_ls, glob_mx, glob_mz
+    real(dp) :: glob_epot, glob_ekin, glob_smin, glob_smax, glob_front, glob_np, gn, gd, xc_g, zc_g
+    integer,  allocatable :: act_mask(:, :)
+    real(dp), allocatable :: stn_num(:), stn_den(:), g_stn(:)
+    character(len=512) :: fn
+    character(len=64)  :: sbuf
+
+    if (.not. this%config%sediment%enabled .or. .not. allocated(this%fields%S)) return
+
+    call vsm_make_sediment_config_pair(this%config, this%config%sediment, s_view, cfg_s)
+    nx = this%mesh%nx_local
+    ny = this%mesh%ny_local
+    dx = this%mesh%dx
+    dy = this%mesh%dy
+    dvol = dx * dy
+
+    allocate(act_mask(0:nx+1, 0:ny+1))
+    call vsm_compute_active_mask(this%mesh, this%fields, s_view, this%config%enable_two_phase, act_mask)
+
+    beta_s_eff = this%config%sediment%beta_s
+    if (beta_s_eff < 0.0_dp) beta_s_eff = (this%config%sediment%rho_s - this%config%rho1) / max(1.0e-12_dp, this%config%rho1)
+    s_thresh = 0.02_dp * merge(abs(this%config%sediment%ic_value), 1.0_dp, abs(this%config%sediment%ic_value) > 1.0e-12_dp)
+
+    n_stn = 0
+    if (allocated(this%config%sediment%station_x)) n_stn = size(this%config%sediment%station_x)
+    allocate(stn_num(max(1, n_stn)), stn_den(max(1, n_stn)), g_stn(max(1, n_stn)))
+    stn_num = 0.0_dp
+    stn_den = 0.0_dp
+    g_stn   = 0.0_dp
+
+    loc_msusp = 0.0_dp; loc_mdep = 0.0_dp; loc_la = 0.0_dp; loc_ls = 0.0_dp
+    loc_mx = 0.0_dp; loc_mz = 0.0_dp; loc_ep_pot = 0.0_dp; loc_ep_kin = 0.0_dp
+    loc_smin = huge(1.0_dp)
+    loc_smax = -huge(1.0_dp)
+    loc_front_x = 0.0_dp
+
+    if (this%mesh%is_boundary_bottom .and. allocated(this%fields%bed_mass)) then
+       do i = 1, nx
+          loc_mdep = loc_mdep + this%fields%bed_mass(i) * dx
+       end do
+    end if
+
+    do j = 1, ny
+       yc = y_center(this%mesh, j)
+       do i = 1, nx
+          xc = x_center(this%mesh, i)
+          sv = this%fields%S(i, j)
+
+          if (allocated(this%fields%obstacle_bed_mass)) then
+             loc_mdep = loc_mdep + this%fields%obstacle_bed_mass(i, j) * dx
+          end if
+          if (allocated(this%fields%solid_mask) .and. this%fields%solid_mask(i, j) /= 0) then
+             loc_ls = loc_ls + abs(sv) * dvol
+          else if (this%config%enable_two_phase .and. this%config%sediment%phase_confined .and. &
+                   this%fields%C(i, j) < this%config%sediment%water_threshold) then
+             loc_la = loc_la + abs(sv) * dvol
+          end if
+
+          if (act_mask(i, j) /= 0) then
+             m = sv * dvol
+             loc_msusp = loc_msusp + m
+             loc_mx = loc_mx + m * xc
+             loc_mz = loc_mz + m * yc
+             if (sv < loc_smin) loc_smin = sv
+             if (sv > loc_smax) loc_smax = sv
+             if (sv >= s_thresh) loc_front_x = max(loc_front_x, x_face(this%mesh, i + 1))
+
+             c_frac = merge(max(0.0_dp, min(1.0_dp, this%fields%C(i, j))), 1.0_dp, this%config%enable_two_phase)
+             loc_ep_pot = loc_ep_pot + c_frac * this%config%rho1 * beta_s_eff * max(0.0_dp, sv) * abs(this%config%gy) * yc * dvol
+
+             uc = 0.5_dp * (this%fields%u(i, j) + this%fields%u(i + 1, j))
+             vc = 0.5_dp * (this%fields%v(i, j) + this%fields%v(i, j + 1))
+             loc_ep_kin = loc_ep_kin + 0.5_dp * this%fields%rho(i, j) * (uc * uc + vc * vc) * dvol
+
+             do s = 1, n_stn
+                if (this%config%sediment%station_x(s) >= x_face(this%mesh, i) .and. &
+                    this%config%sediment%station_x(s) <  x_face(this%mesh, i + 1)) then
+                   stn_num(s) = stn_num(s) + sv * dy
+                   stn_den(s) = stn_den(s) + dy
+                end if
+             end do
+          end if
+       end do
+    end do
+
+    glob_msusp = global_sum(this%mesh, loc_msusp)
+    glob_mdep  = global_sum(this%mesh, loc_mdep)
+    glob_mtot  = glob_msusp + glob_mdep
+    glob_la    = global_sum(this%mesh, loc_la)
+    glob_ls    = global_sum(this%mesh, loc_ls)
+    glob_mx    = global_sum(this%mesh, loc_mx)
+    glob_mz    = global_sum(this%mesh, loc_mz)
+    glob_epot  = global_sum(this%mesh, loc_ep_pot)
+    glob_ekin  = global_sum(this%mesh, loc_ep_kin)
+    glob_smax  = global_max(this%mesh, loc_smax)
+    glob_smin  = -global_max(this%mesh, -loc_smin)
+    glob_front = global_max(this%mesh, loc_front_x)
+    glob_np    = global_sum(this%mesh, real(this%sediment_vsm_solver%count, dp))
+
+    do s = 1, n_stn
+       gn = global_sum(this%mesh, stn_num(s))
+       gd = global_sum(this%mesh, stn_den(s))
+       g_stn(s) = merge(gn / gd, 0.0_dp, gd > 1.0e-30_dp)
+    end do
+
+    if (glob_smax < glob_smin) then
+       glob_smin = 0.0_dp
+       glob_smax = 0.0_dp
+    end if
+    if (abs(glob_msusp) > 1.0e-30_dp) then
+       xc_g = glob_mx / glob_msusp
+       zc_g = glob_mz / glob_msusp
+    else
+       xc_g = 0.0_dp
+       zc_g = 0.0_dp
+    end if
+
+    if (this%mesh%rank == 0) then
+       fn = trim(this%config%output_dir) // "/sediment_diagnostics.csv"
+       if (init_header) then
+          open(newunit=u_csv, file=trim(fn), status="replace", action="write", iostat=io_stat)
+       else
+          open(newunit=u_csv, file=trim(fn), status="old", position="append", action="write", iostat=io_stat)
+       end if
+       if (io_stat == 0) then
+          if (init_header) then
+             write(u_csv, '(A)', advance='no') &
+               "step,t,mass_suspended,mass_deposited,mass_total,mass_air_leak,mass_solid_leak,S_min,S_max,front_x,xc_susp,zc_susp,ep_pot,ep_kin,particles"
+             do s = 1, n_stn
+                write(u_csv, '(A,I0)', advance='no') ",c_station_", s
+             end do
+             write(u_csv, *)
+          end if
+          write(u_csv, '(I0)', advance='no') step
+          call write_csv_real_s(u_csv, t_cur)
+          call write_csv_real_s(u_csv, glob_msusp)
+          call write_csv_real_s(u_csv, glob_mdep)
+          call write_csv_real_s(u_csv, glob_mtot)
+          call write_csv_real_s(u_csv, glob_la)
+          call write_csv_real_s(u_csv, glob_ls)
+          call write_csv_real_s(u_csv, glob_smin)
+          call write_csv_real_s(u_csv, glob_smax)
+          call write_csv_real_s(u_csv, glob_front)
+          call write_csv_real_s(u_csv, xc_g)
+          call write_csv_real_s(u_csv, zc_g)
+          call write_csv_real_s(u_csv, glob_epot)
+          call write_csv_real_s(u_csv, glob_ekin)
+          write(u_csv, '(A,I0)', advance='no') ",", nint(glob_np, kind=8)
+          do s = 1, n_stn
+             call write_csv_real_s(u_csv, g_stn(s))
+          end do
+          write(u_csv, *)
+          close(u_csv)
+       end if
+    end if
+
+    deallocate(act_mask, stn_num, stn_den, g_stn)
+
+  contains
+
+    subroutine write_csv_real_s(unit_no, val)
+      integer,  intent(in) :: unit_no
+      real(dp), intent(in) :: val
+      write(sbuf, '(ES20.10E3)') val
+      write(unit_no, '(A,A)', advance='no') ",", trim(adjustl(sbuf))
+    end subroutine write_csv_real_s
+
+  end subroutine sim_write_sediment_diagnostics
 
 end module module_simulation

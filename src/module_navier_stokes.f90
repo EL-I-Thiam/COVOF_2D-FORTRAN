@@ -90,15 +90,23 @@ contains
     logical                       :: in_obs
     ! Déclaration de variable locale / paramètre de calcul
     real(dp) :: x_f, y_c
+    integer :: ko
 
-    ! Affectation et calcul numérique
     in_obs = .false.
-    if (.not. cfg%obs_enabled) return
-    ! Affectation et calcul numérique
     x_f = x_face(mesh, i)
-    ! Affectation et calcul numérique
     y_c = y_center(mesh, j)
-    ! Affectation et calcul numérique
+    if (allocated(cfg%obstacles) .and. size(cfg%obstacles) > 0) then
+       do ko = 1, size(cfg%obstacles)
+          if (is_in_obstacle(x_f, y_c, cfg%obstacles(ko)%obs_type, cfg%obstacles(ko)%x0, &
+                             cfg%obstacles(ko)%y0, cfg%obstacles(ko)%x1, cfg%obstacles(ko)%y1, &
+                             cfg%obstacles(ko)%xc, cfg%obstacles(ko)%yc, cfg%obstacles(ko)%radius)) then
+             in_obs = .true.
+             return
+          end if
+       end do
+       return
+    end if
+    if (.not. cfg%obs_enabled) return
     in_obs = is_in_obstacle(x_f, y_c, cfg%obs_type, cfg%obs_x0, cfg%obs_y0, &
                             cfg%obs_x1, cfg%obs_y1, cfg%obs_xc, cfg%obs_yc, cfg%obs_radius)
   end function is_u_face_in_obstacle
@@ -117,15 +125,23 @@ contains
     logical                       :: in_obs
     ! Déclaration de variable locale / paramètre de calcul
     real(dp) :: x_c, y_f
+    integer :: ko
 
-    ! Affectation et calcul numérique
     in_obs = .false.
-    if (.not. cfg%obs_enabled) return
-    ! Affectation et calcul numérique
     x_c = x_center(mesh, i)
-    ! Affectation et calcul numérique
     y_f = y_face(mesh, j)
-    ! Affectation et calcul numérique
+    if (allocated(cfg%obstacles) .and. size(cfg%obstacles) > 0) then
+       do ko = 1, size(cfg%obstacles)
+          if (is_in_obstacle(x_c, y_f, cfg%obstacles(ko)%obs_type, cfg%obstacles(ko)%x0, &
+                             cfg%obstacles(ko)%y0, cfg%obstacles(ko)%x1, cfg%obstacles(ko)%y1, &
+                             cfg%obstacles(ko)%xc, cfg%obstacles(ko)%yc, cfg%obstacles(ko)%radius)) then
+             in_obs = .true.
+             return
+          end if
+       end do
+       return
+    end if
+    if (.not. cfg%obs_enabled) return
     in_obs = is_in_obstacle(x_c, y_f, cfg%obs_type, cfg%obs_x0, cfg%obs_y0, &
                             cfg%obs_x1, cfg%obs_y1, cfg%obs_xc, cfg%obs_yc, cfg%obs_radius)
   end function is_v_face_in_obstacle
@@ -428,10 +444,22 @@ contains
     real(dp) :: chi, u_c, v_c, dp_dx, dp_dy, dT_dx, dT_dy, beta_th, b1, b2, c_frac
     ! Déclaration de variable locale / paramètre de calcul
     logical  :: is_wall_bot, is_wall_top, in_obs, is_solid_obs, has_ee, has_ww, has_nn, has_ss, use_conv, use_gear
+    logical  :: r_has_l, r_has_r, r_has_b, r_has_t
     real(dp) :: phi_E, phi_W, phi_N, phi_S, q_ee, q_ww, q_nn, q_ss
+    real(dp), allocatable :: u_m1_y(:), u_p2_y(:), u_m1_x(:), u_p2_x(:)
+    real(dp), allocatable :: v_m1_y(:), v_p2_y(:), v_m1_x(:), v_p2_x(:)
 
     use_conv = cfg%enable_convection .and. (.not. (cfg%compressible .and. cfg%enable_ssp_rk3_momentum))
     use_gear = (.not. cfg%enable_ssp_rk3_momentum) .and. (cfg%time_scheme == TIME_SCHEME_GEAR) .and. fields_old%has_nm1
+    r_has_l = .false.; r_has_r = .false.; r_has_b = .false.; r_has_t = .false.
+    if (use_conv .and. cfg%convective_scheme /= CONV_CENTERED .and. cfg%convective_scheme /= CONV_UPWIND) then
+       allocate(u_m1_y(0:mesh%ny_local+1), u_p2_y(0:mesh%ny_local+1), u_m1_x(0:mesh%nx_local+1), u_p2_x(0:mesh%nx_local+1))
+       allocate(v_m1_y(0:mesh%ny_local+1), v_p2_y(0:mesh%ny_local+1), v_m1_x(0:mesh%nx_local+1), v_p2_x(0:mesh%nx_local+1))
+       call exchange_tvd_vel_second_ring(mesh, fields_old%u, fields_old%v, &
+                                         u_m1_y, u_p2_y, u_m1_x, u_p2_x, &
+                                         v_m1_y, v_p2_y, v_m1_x, v_p2_x, &
+                                         r_has_l, r_has_r, r_has_b, r_has_t)
+    end if
 
     ! Calcul de la métrique spatiale élémentaire
     dx = mesh%dx
@@ -528,14 +556,38 @@ contains
         if (use_conv) then
           call compute_u_conv_fluxes(mesh, cfg, fields_old, i, j, dx, dy, conv_E, conv_W, conv_N, conv_S)
 
-          has_ee = (i + 2 <= mesh%nx_local + 1)
-          has_ww = (i - 2 >= 0)
-          has_nn = (j + 2 <= mesh%ny_local + 1)
-          has_ss = (j - 2 >= 0)
-          q_ee = merge(fields_old%u(min(i + 2, mesh%nx_local + 1), j), 0.0_dp, has_ee)
-          q_ww = merge(fields_old%u(max(i - 2, 0), j), 0.0_dp, has_ww)
-          q_nn = merge(fields_old%u(i, min(j + 2, mesh%ny_local + 1)), 0.0_dp, has_nn)
-          q_ss = merge(fields_old%u(i, max(j - 2, 0)), 0.0_dp, has_ss)
+          has_ee = (i + 2 <= mesh%nx_local + 1) .or. (i + 2 == mesh%nx_local + 2 .and. r_has_r)
+          has_ww = (i - 2 >= 0) .or. (i - 2 == -1 .and. r_has_l)
+          has_nn = (j + 2 <= mesh%ny_local + 1) .or. (j + 2 == mesh%ny_local + 2 .and. r_has_t)
+          has_ss = (j - 2 >= 0) .or. (j - 2 == -1 .and. r_has_b)
+          if (i + 2 <= mesh%nx_local + 1) then
+             q_ee = fields_old%u(i + 2, j)
+          else if (has_ee) then
+             q_ee = u_p2_y(j)
+          else
+             q_ee = 0.0_dp
+          end if
+          if (i - 2 >= 0) then
+             q_ww = fields_old%u(i - 2, j)
+          else if (has_ww) then
+             q_ww = u_m1_y(j)
+          else
+             q_ww = 0.0_dp
+          end if
+          if (j + 2 <= mesh%ny_local + 1) then
+             q_nn = fields_old%u(i, j + 2)
+          else if (has_nn) then
+             q_nn = u_p2_x(i)
+          else
+             q_nn = 0.0_dp
+          end if
+          if (j - 2 >= 0) then
+             q_ss = fields_old%u(i, j - 2)
+          else if (has_ss) then
+             q_ss = u_m1_x(i)
+          else
+             q_ss = 0.0_dp
+          end if
 
           phi_E = conv_face_flux(cfg%convective_scheme, conv_E, tf%u(i, j), tf%u(i + 1, j), &
                                  fields_old%u(i - 1, j), fields_old%u(i, j), fields_old%u(i + 1, j), q_ee, .true., has_ee)
@@ -610,7 +662,8 @@ contains
         ! Traînée poreuse de Darcy-Brinkman pour obstacle perméable
         if (is_u_face_in_obstacle(mesh, cfg, i, j)) then
           if (cfg%obs_perm > 1.0e-12_dp) then
-            val = val + (0.5_dp * (fields_old%mu(i - 1, j) + fields_old%mu(i, j)) / cfg%obs_perm) * dvol * tf%u(i, j)
+            val = val + (0.5_dp * (laminar_mu_cell(fields_old, i - 1, j) + &
+                                   laminar_mu_cell(fields_old, i, j)) / cfg%obs_perm) * dvol * tf%u(i, j)
           end if
         end if
 
@@ -661,14 +714,38 @@ contains
         if (use_conv) then
           call compute_v_conv_fluxes(mesh, cfg, fields_old, i, j, dx, dy, conv_E, conv_W, conv_N, conv_S)
 
-          has_ee = (i + 2 <= mesh%nx_local + 1)
-          has_ww = (i - 2 >= 0)
-          has_nn = (j + 2 <= mesh%ny_local + 1)
-          has_ss = (j - 2 >= 0)
-          q_ee = merge(fields_old%v(min(i + 2, mesh%nx_local + 1), j), 0.0_dp, has_ee)
-          q_ww = merge(fields_old%v(max(i - 2, 0), j), 0.0_dp, has_ww)
-          q_nn = merge(fields_old%v(i, min(j + 2, mesh%ny_local + 1)), 0.0_dp, has_nn)
-          q_ss = merge(fields_old%v(i, max(j - 2, 0)), 0.0_dp, has_ss)
+          has_ee = (i + 2 <= mesh%nx_local + 1) .or. (i + 2 == mesh%nx_local + 2 .and. r_has_r)
+          has_ww = (i - 2 >= 0) .or. (i - 2 == -1 .and. r_has_l)
+          has_nn = (j + 2 <= mesh%ny_local + 1) .or. (j + 2 == mesh%ny_local + 2 .and. r_has_t)
+          has_ss = (j - 2 >= 0) .or. (j - 2 == -1 .and. r_has_b)
+          if (i + 2 <= mesh%nx_local + 1) then
+             q_ee = fields_old%v(i + 2, j)
+          else if (has_ee) then
+             q_ee = v_p2_y(j)
+          else
+             q_ee = 0.0_dp
+          end if
+          if (i - 2 >= 0) then
+             q_ww = fields_old%v(i - 2, j)
+          else if (has_ww) then
+             q_ww = v_m1_y(j)
+          else
+             q_ww = 0.0_dp
+          end if
+          if (j + 2 <= mesh%ny_local + 1) then
+             q_nn = fields_old%v(i, j + 2)
+          else if (has_nn) then
+             q_nn = v_p2_x(i)
+          else
+             q_nn = 0.0_dp
+          end if
+          if (j - 2 >= 0) then
+             q_ss = fields_old%v(i, j - 2)
+          else if (has_ss) then
+             q_ss = v_m1_x(i)
+          else
+             q_ss = 0.0_dp
+          end if
 
           phi_E = conv_face_flux(cfg%convective_scheme, conv_E, tf%v(i, j), tf%v(i + 1, j), &
                                  fields_old%v(i - 1, j), fields_old%v(i, j), fields_old%v(i + 1, j), q_ee, .true., has_ee)
@@ -743,7 +820,8 @@ contains
         ! Traînée poreuse de Darcy-Brinkman pour obstacle perméable
         if (in_obs) then
           if (cfg%obs_perm > 1.0e-12_dp) then
-            val = val + (0.5_dp * (fields_old%mu(i, j - 1) + fields_old%mu(i, j)) / cfg%obs_perm) * dvol * tf%v(i, j)
+            val = val + (0.5_dp * (laminar_mu_cell(fields_old, i, j - 1) + &
+                                   laminar_mu_cell(fields_old, i, j)) / cfg%obs_perm) * dvol * tf%v(i, j)
           end if
         end if
 
@@ -825,7 +903,7 @@ contains
     ! Déclaration de variable locale / paramètre de calcul
     real(dp) :: rho_u, rho_v, diag_bc, val, u_bc, v_bc, y_pos, h_step, grad_p
     ! Déclaration de variable locale / paramètre de calcul
-    real(dp) :: mu_N, mu_S, mu_W, mu_E, T_v
+    real(dp) :: mu_N, mu_S, mu_W, mu_E, T_v, s_v, beta_s_eff, c_dn, c_up, c_v
     real(dp) :: alpha_time, u_inertial, v_inertial, u_face, v_face, du_dx, du_dy, dv_dx, dv_dy
     ! Déclaration des variables pour l'injecteur JET_INLET (Cas 3.3 Fluids 2021)
     real(dp) :: xc_jet, half_w_jet
@@ -932,7 +1010,12 @@ contains
             if (trim(cfg%bc_left%profile) == "PARABOLIC") then
               y_pos = y_center(mesh, j)
               u_bc = 6.0_dp * cfg%bc_left%u * y_pos * (mesh%ly - y_pos) / (mesh%ly * mesh%ly)
-            else if (cfg%obs_enabled .and. cfg%obs_type == OBS_BOX) then
+            else if (trim(cfg%bc_left%profile) == "JET_INLET") then
+              xc_jet = merge(cfg%bc_left%jet_center, 0.5_dp * mesh%ly, cfg%bc_left%jet_center > 0.0_dp)
+              half_w_jet = merge(0.5_dp * cfg%bc_left%jet_width, 0.04_dp, cfg%bc_left%jet_width > 0.0_dp)
+              u_bc = merge(cfg%bc_left%u, 0.0_dp, abs(y_center(mesh, j) - xc_jet) <= half_w_jet)
+            else if (trim(cfg%bc_left%profile) == "POISEUILLE_STEP" .or. &
+                     (cfg%obs_enabled .and. cfg%obs_type == OBS_BOX .and. cfg%obs_x0 <= 1.0e-6_dp)) then
               y_pos = y_center(mesh, j)
               if (y_pos >= cfg%obs_y1) then
                 h_step = mesh%ly - cfg%obs_y1
@@ -1051,7 +1134,15 @@ contains
           ! Affectation et calcul numérique
           v_bc = 0.0_dp
           ! Affectation et calcul numérique
-          if (cfg%bc_bottom%btype == BC_DIRICHLET) v_bc = cfg%bc_bottom%v
+          if (cfg%bc_bottom%btype == BC_DIRICHLET) then
+            if (trim(cfg%bc_bottom%profile) == "JET_INLET") then
+              xc_jet = merge(cfg%bc_bottom%jet_center, 0.5_dp * mesh%lx, cfg%bc_bottom%jet_center > 0.0_dp)
+              half_w_jet = merge(0.5_dp * cfg%bc_bottom%jet_width, 0.04_dp, cfg%bc_bottom%jet_width > 0.0_dp)
+              v_bc = merge(cfg%bc_bottom%v, 0.0_dp, abs(x_center(mesh, i) - xc_jet) <= half_w_jet)
+            else
+              v_bc = cfg%bc_bottom%v
+            end if
+          end if
           ! Affectation et calcul numérique
           rhs(dof) = diag_bc * v_bc
           cycle
@@ -1102,7 +1193,29 @@ contains
           ! Affectation et calcul numérique
           T_v = 0.5_dp * (fields%T(i, j) + fields%T(i, j - 1))
           ! Affectation et calcul numérique
-          val = val + rho_v * cfg%beta * (T_v - cfg%T_ref) * cfg%gy * dvol
+          val = val + merge(-1.0_dp, 1.0_dp, cfg%turbulence%fix_thermal_boussinesq_sign) * &
+                      rho_v * cfg%beta * (T_v - cfg%T_ref) * cfg%gy * dvol
+        end if
+
+        ! Poussée d'Archimède sédimentaire Boussinesq (Palier P3, confinée à la phase eau si diphasique)
+        if (cfg%sediment%enabled .and. .not. cfg%compressible .and. &
+            trim(cfg%sediment%buoyancy_mode) == "BOUSSINESQ" .and. allocated(fields%S)) then
+          c_v = 1.0_dp
+          if (cfg%enable_two_phase .and. cfg%sediment%phase_confined) then
+             c_dn = max(0.0_dp, min(1.0_dp, fields%C(i, j - 1)))
+             c_up = max(0.0_dp, min(1.0_dp, fields%C(i, j)))
+             if (min(c_dn, c_up) >= cfg%sediment%water_threshold) then
+                c_v = 0.5_dp * (c_dn + c_up)
+             else
+                c_v = 0.0_dp
+             end if
+          end if
+          if (c_v > 0.0_dp) then
+             beta_s_eff = cfg%sediment%beta_s
+             if (beta_s_eff < 0.0_dp) beta_s_eff = (cfg%sediment%rho_s - cfg%rho1) / max(1.0e-12_dp, cfg%rho1)
+             s_v = 0.5_dp * (fields%S(i, j) + fields%S(i, j - 1))
+             val = val + c_v * cfg%rho1 * beta_s_eff * (s_v - cfg%sediment%S_ref) * cfg%gy * dvol
+          end if
         end if
 
         ! Affectation et calcul numérique
@@ -1252,7 +1365,12 @@ contains
     p_max = global_max(mesh, loc_p_max)
 
     u0 = merge(cfg%u0_ref, u_max, cfg%u0_ref > 0.0_dp)
-    if (u0 < 1.0e-12_dp) then
+    if (g_norm > 0.0_dp .and. cfg%u0_ref <= 0.0_dp) then
+       u_grav = 1.0e-7_dp * max(1.0_dp, sqrt(g_norm * L0))
+    else
+       u_grav = 1.0e-12_dp
+    end if
+    if (u0 < u_grav) then
       u_grav = merge(sqrt(g_norm * L0), 0.0_dp, g_norm > 0.0_dp)
       mu_max = max(cfg%mu1, cfg%mu2)
       u_cap  = merge(sigma_val / mu_max, 0.0_dp, sigma_val > 0.0_dp .and. mu_max > 1.0e-30_dp)
@@ -1512,7 +1630,7 @@ contains
         brink = 0.0_dp
         if (is_u_face_in_obstacle(mesh, cfg, i, j)) then
           if (cfg%obs_perm > 1.0e-12_dp) then
-            mu_avg_obs = 0.5_dp * (mu_w + mu_e)
+            mu_avg_obs = 0.5_dp * (laminar_mu_cell(fields, i - 1, j) + laminar_mu_cell(fields, i, j))
             brink = (mu_avg_obs / cfg%obs_perm) * dvol
           end if
         end if
@@ -1621,7 +1739,7 @@ contains
         brink = 0.0_dp
         if (is_v_face_in_obstacle(mesh, cfg, i, j)) then
           if (cfg%obs_perm > 1.0e-12_dp) then
-            mu_avg_obs = 0.5_dp * (mu_s + mu_n)
+            mu_avg_obs = 0.5_dp * (laminar_mu_cell(fields, i, j - 1) + laminar_mu_cell(fields, i, j))
             brink = (mu_avg_obs / cfg%obs_perm) * dvol
           end if
         end if
@@ -1721,7 +1839,8 @@ contains
     ! Déclaration de variable locale / paramètre de calcul
     integer :: nx, ny, n_cells, i, j, c_dof, iter, max_it
     ! Déclaration de variable locale / paramètre de calcul
-    real(dp) :: dx, dy, dvol, rho, Cp, k_th, rho_loc, rho_e, rho_w, rho_n, rho_s
+    real(dp) :: dx, dy, dvol, rho, Cp, k_th, inv_prt, rho_loc, rho_e, rho_w, rho_n, rho_s
+    logical  :: use_turb_k
     ! Déclaration de variable locale / paramètre de calcul
     real(dp) :: u_e, u_w, v_n, v_s
     ! Déclaration de variable locale / paramètre de calcul
@@ -1729,7 +1848,7 @@ contains
     ! Déclaration de variable locale / paramètre de calcul
     real(dp) :: a_c, val
     ! Déclaration de variable locale / paramètre de calcul
-    real(dp), allocatable :: a_diag(:), a_east(:), a_west(:), a_north(:), a_south(:)
+    real(dp), allocatable :: a_diag(:), a_east(:), a_west(:), a_north(:), a_south(:), k_eff(:, :)
     ! Déclaration de variable locale / paramètre de calcul
     real(dp), allocatable :: rhs(:), T_sol(:), r(:), p(:), v_vec(:), s_vec(:), t_vec(:)
     ! Déclaration de variable locale / paramètre de calcul
@@ -1765,6 +1884,17 @@ contains
     Cp = cfg%Cp
     ! Affectation et calcul numérique
     k_th = cfg%k_thermal
+    use_turb_k = cfg%turbulence%enabled .and. allocated(fields%mu_t)
+    if (use_turb_k) then
+      allocate(k_eff(0:nx+1, 0:ny+1))
+      inv_prt = 1.0_dp / max(1.0e-6_dp, cfg%turbulence%Pr_t)
+      k_eff = k_th + Cp * fields%mu_t * inv_prt
+      call sync_cell_scalar(mesh, k_eff)
+      if (mesh%is_boundary_left)   k_eff(0, :)    = k_eff(1, :)
+      if (mesh%is_boundary_right)  k_eff(nx+1, :) = k_eff(nx, :)
+      if (mesh%is_boundary_bottom) k_eff(:, 0)    = k_eff(:, 1)
+      if (mesh%is_boundary_top)    k_eff(:, ny+1) = k_eff(:, ny)
+    end if
 
     ! Allocation dynamique de tableau contigu en mémoire
     allocate(a_diag(n_cells), a_east(n_cells), a_west(n_cells), a_north(n_cells), a_south(n_cells))
@@ -1800,7 +1930,11 @@ contains
         rhs(c_dof) = a_c * fields%T(i, j)
 
         u_e = fields%u(i + 1, j)
-        d_e = k_th * dy / dx
+        if (use_turb_k) then
+           d_e = face_harmonic_k(k_eff(i, j), k_eff(i + 1, j)) * dy / dx
+        else
+           d_e = k_th * dy / dx
+        end if
         if (i < nx) then
            rho_e = 0.5_dp * (rho_loc + fields%rho(i + 1, j))
         else
@@ -1809,7 +1943,11 @@ contains
         conv_e = rho_e * Cp * u_e * dy * 0.5_dp
 
         u_w = fields%u(i, j)
-        d_w = k_th * dy / dx
+        if (use_turb_k) then
+           d_w = face_harmonic_k(k_eff(i, j), k_eff(i - 1, j)) * dy / dx
+        else
+           d_w = k_th * dy / dx
+        end if
         if (i > 1) then
            rho_w = 0.5_dp * (fields%rho(i - 1, j) + rho_loc)
         else
@@ -1818,7 +1956,11 @@ contains
         conv_w = rho_w * Cp * u_w * dy * 0.5_dp
 
         v_n = fields%v(i, j + 1)
-        d_n = k_th * dx / dy
+        if (use_turb_k) then
+           d_n = face_harmonic_k(k_eff(i, j), k_eff(i, j + 1)) * dx / dy
+        else
+           d_n = k_th * dx / dy
+        end if
         if (j < ny) then
            rho_n = 0.5_dp * (rho_loc + fields%rho(i, j + 1))
         else
@@ -1827,7 +1969,11 @@ contains
         conv_n = rho_n * Cp * v_n * dx * 0.5_dp
 
         v_s = fields%v(i, j)
-        d_s = k_th * dx / dy
+        if (use_turb_k) then
+           d_s = face_harmonic_k(k_eff(i, j), k_eff(i, j - 1)) * dx / dy
+        else
+           d_s = k_th * dx / dy
+        end if
         if (j > 1) then
            rho_s = 0.5_dp * (fields%rho(i, j - 1) + rho_loc)
         else
@@ -2085,6 +2231,7 @@ contains
 
     ! Libération de la mémoire allouée
     deallocate(a_diag, a_east, a_west, a_north, a_south)
+    if (allocated(k_eff)) deallocate(k_eff)
     ! Libération de la mémoire allouée
     deallocate(rhs, T_sol, r, p, v_vec, s_vec, t_vec, r0_hat, y_prec, z_prec)
   end subroutine ns_solve_energy
@@ -2713,5 +2860,21 @@ contains
        end do
     end do
   end subroutine div_flux_v_cui
+
+  pure real(dp) function laminar_mu_cell(fields, i, j)
+    type(flow_fields_t), intent(in) :: fields
+    integer,             intent(in) :: i, j
+    real(dp) :: mt
+    mt = 0.0_dp
+    if (allocated(fields%mu_t)) mt = fields%mu_t(i, j)
+    laminar_mu_cell = max(1.0e-12_dp, fields%mu(i, j) - mt)
+  end function laminar_mu_cell
+
+  pure real(dp) function face_harmonic_k(k1, k2)
+    real(dp), intent(in) :: k1, k2
+    real(dp) :: den
+    den = k1 + k2
+    face_harmonic_k = merge(2.0_dp * k1 * k2 / den, 0.0_dp, den > 1.0e-30_dp)
+  end function face_harmonic_k
 
 end module module_navier_stokes

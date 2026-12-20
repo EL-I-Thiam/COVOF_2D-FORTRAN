@@ -11,6 +11,9 @@ module module_json
   public :: json_get_int
   public :: json_get_bool
   public :: json_get_obstacle
+  public :: json_find_array_slice
+  public :: json_extract_objects
+  public :: json_extract_real_array
 
 contains
 
@@ -445,5 +448,185 @@ contains
        found = .true.
     end if
   end subroutine json_get_obstacle
+
+  ! Extrait le bloc [...] correspondant au chemin JSON (ex: "obstacles" ou "scalar_transport.station_x")
+  subroutine json_find_array_slice(buffer, path, arr_str, found)
+    character(len=*), intent(in) :: buffer, path
+    character(len=:), allocatable, intent(out) :: arr_str
+    logical, intent(out) :: found
+
+    character(len=:), allocatable :: cur_buf
+    character(len=64) :: key, sub_path
+    character(len=70) :: search_key
+    integer :: p_dot, pos_key, pos_colon, start_pos, end_pos, depth
+    logical :: in_str
+
+    found = .false.
+    arr_str = ""
+    cur_buf = buffer
+    sub_path = adjustl(trim(path))
+
+    do while (len_trim(sub_path) > 0)
+       p_dot = index(sub_path, ".")
+       if (p_dot > 0) then
+          key = sub_path(1:p_dot-1)
+          sub_path = adjustl(sub_path(p_dot+1:))
+       else
+          key = trim(sub_path)
+          sub_path = ""
+       end if
+
+       search_key = '"' // trim(key) // '"'
+       pos_key = index(cur_buf, trim(search_key))
+       if (pos_key <= 0) return
+
+       pos_colon = pos_key + len_trim(search_key)
+       do while (pos_colon <= len(cur_buf) .and. cur_buf(pos_colon:pos_colon) /= ':')
+          pos_colon = pos_colon + 1
+       end do
+       if (pos_colon > len(cur_buf)) return
+
+       if (len_trim(sub_path) > 0) then
+          start_pos = pos_colon + 1
+          do while (start_pos <= len(cur_buf) .and. cur_buf(start_pos:start_pos) /= '{' .and. cur_buf(start_pos:start_pos) /= '[')
+             start_pos = start_pos + 1
+          end do
+          if (start_pos > len(cur_buf)) return
+          depth = 1
+          end_pos = start_pos + 1
+          in_str = .false.
+          do while (end_pos <= len(cur_buf) .and. depth > 0)
+             if (cur_buf(end_pos:end_pos) == '"') then
+                in_str = .not. in_str
+             else if (.not. in_str) then
+                if (cur_buf(end_pos:end_pos) == '{' .or. cur_buf(end_pos:end_pos) == '[') depth = depth + 1
+                if (cur_buf(end_pos:end_pos) == '}' .or. cur_buf(end_pos:end_pos) == ']') depth = depth - 1
+             end if
+             end_pos = end_pos + 1
+          end do
+          cur_buf = cur_buf(start_pos:end_pos-1)
+       else
+          start_pos = pos_colon + 1
+          do while (start_pos <= len(cur_buf) .and. (cur_buf(start_pos:start_pos) == ' ' .or. &
+                    cur_buf(start_pos:start_pos) == char(9) .or. cur_buf(start_pos:start_pos) == char(10) .or. &
+                    cur_buf(start_pos:start_pos) == char(13)))
+             start_pos = start_pos + 1
+          end do
+          if (start_pos > len(cur_buf)) return
+          if (cur_buf(start_pos:start_pos) /= '[') return
+          depth = 1
+          end_pos = start_pos + 1
+          in_str = .false.
+          do while (end_pos <= len(cur_buf) .and. depth > 0)
+             if (cur_buf(end_pos:end_pos) == '"') then
+                in_str = .not. in_str
+             else if (.not. in_str) then
+                if (cur_buf(end_pos:end_pos) == '[') depth = depth + 1
+                if (cur_buf(end_pos:end_pos) == ']') depth = depth - 1
+             end if
+             end_pos = end_pos + 1
+          end do
+          arr_str = cur_buf(start_pos:end_pos-1)
+          found = .true.
+          return
+       end if
+    end do
+  end subroutine json_find_array_slice
+
+  ! Extrait les objets { ... } de premier niveau contenus dans arr_str ([ ... ])
+  subroutine json_extract_objects(arr_str, objs, n_objs)
+    character(len=*), intent(in) :: arr_str
+    character(len=:), allocatable, intent(out) :: objs(:)
+    integer, intent(out) :: n_objs
+
+    integer :: i, depth, obj_start, max_len, count_pass
+    logical :: in_str
+
+    n_objs = 0
+    max_len = 1
+    depth = 0
+    in_str = .false.
+    obj_start = 0
+
+    do count_pass = 1, 2
+       if (count_pass == 2) then
+          if (n_objs == 0) then
+             allocate(character(len=1) :: objs(0))
+             return
+          end if
+          allocate(character(len=max_len) :: objs(n_objs))
+          objs = ""
+       end if
+
+       n_objs = 0
+       depth = 0
+       in_str = .false.
+       obj_start = 0
+       do i = 1, len(arr_str)
+          if (arr_str(i:i) == '"') then
+             in_str = .not. in_str
+          else if (.not. in_str) then
+             if (arr_str(i:i) == '{') then
+                if (depth == 0) obj_start = i
+                depth = depth + 1
+             else if (arr_str(i:i) == '}') then
+                depth = depth - 1
+                if (depth == 0 .and. obj_start > 0) then
+                   n_objs = n_objs + 1
+                   if (count_pass == 1) then
+                      max_len = max(max_len, i - obj_start + 1)
+                   else
+                      objs(n_objs) = arr_str(obj_start:i)
+                   end if
+                   obj_start = 0
+                end if
+             end if
+          end if
+       end do
+    end do
+  end subroutine json_extract_objects
+
+  ! Extrait un tableau de réels dp depuis arr_str ([ v1, v2, ... ])
+  subroutine json_extract_real_array(arr_str, vals, n_vals)
+    character(len=*), intent(in) :: arr_str
+    real(dp), allocatable, intent(out) :: vals(:)
+    integer, intent(out) :: n_vals
+
+    integer :: i, s_idx, tok_start, pass_idx, ios
+    character(len=64) :: tok
+    real(dp) :: tmp
+
+    n_vals = 0
+    do pass_idx = 1, 2
+       if (pass_idx == 2) allocate(vals(n_vals))
+       n_vals = 0
+       i = 1
+       s_idx = len_trim(arr_str)
+       do while (i <= s_idx)
+          do while (i <= s_idx .and. (arr_str(i:i) == '[' .or. arr_str(i:i) == ']' .or. &
+                    arr_str(i:i) == ',' .or. arr_str(i:i) == ' ' .or. arr_str(i:i) == char(9) .or. &
+                    arr_str(i:i) == char(10) .or. arr_str(i:i) == char(13)))
+             i = i + 1
+          end do
+          if (i > s_idx) exit
+          tok_start = i
+          do while (i <= s_idx .and. arr_str(i:i) /= ',' .and. arr_str(i:i) /= ']' .and. &
+                    arr_str(i:i) /= ' ' .and. arr_str(i:i) /= char(9) .and. &
+                    arr_str(i:i) /= char(10) .and. arr_str(i:i) /= char(13))
+             i = i + 1
+          end do
+          tok = arr_str(tok_start:i-1)
+          read(tok, *, iostat=ios) tmp
+          if (ios == 0) then
+             n_vals = n_vals + 1
+             if (pass_idx == 2) vals(n_vals) = tmp
+          end if
+       end do
+       if (n_vals == 0) then
+          allocate(vals(0))
+          return
+       end if
+    end do
+  end subroutine json_extract_real_array
 
 end module module_json

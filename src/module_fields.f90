@@ -83,6 +83,20 @@ module module_fields
      logical,  allocatable :: has_marker_normal(:, :) ! Vrai si normale de marqueurs valide dans la cellule
      logical,  allocatable :: has_marker_kappa(:, :)  ! Vrai si courbure de marqueurs valide dans la cellule
 
+     ! --- Champs optionnels de référence analytique et traceur passif (Paliers P1/P2) ---
+     real(dp), allocatable :: phi(:, :)
+     real(dp), allocatable :: phi_exact(:, :)
+     real(dp), allocatable :: phi_err(:, :)
+
+     ! --- Champs optionnels sédiments et dépôt au lit (Palier P3) ---
+     real(dp), allocatable :: S(:, :)
+     real(dp), allocatable :: bed_mass(:)
+     real(dp), allocatable :: obstacle_bed_mass(:, :)
+
+     ! --- Champs optionnels de viscosité turbulente sous-maille LES (Palier P4) ---
+     real(dp), allocatable :: mu_t(:, :)
+     real(dp), allocatable :: mu_t_node(:, :)
+
      ! --- Indicateurs et Diagnostics de Validation ---
      real(dp) :: mean_nusselt = 0.0_dp       ! Nombre de Nusselt moyen mesuré à la paroi chaude
 
@@ -223,6 +237,14 @@ contains
     if (allocated(fields%marker_kappa))      deallocate(fields%marker_kappa)
     if (allocated(fields%has_marker_normal)) deallocate(fields%has_marker_normal)
     if (allocated(fields%has_marker_kappa))  deallocate(fields%has_marker_kappa)
+    if (allocated(fields%phi))               deallocate(fields%phi)
+    if (allocated(fields%phi_exact))         deallocate(fields%phi_exact)
+    if (allocated(fields%phi_err))           deallocate(fields%phi_err)
+    if (allocated(fields%S))                 deallocate(fields%S)
+    if (allocated(fields%bed_mass))          deallocate(fields%bed_mass)
+    if (allocated(fields%obstacle_bed_mass)) deallocate(fields%obstacle_bed_mass)
+    if (allocated(fields%mu_t))              deallocate(fields%mu_t)
+    if (allocated(fields%mu_t_node))         deallocate(fields%mu_t_node)
 
     fields%nx = 0
     fields%ny = 0

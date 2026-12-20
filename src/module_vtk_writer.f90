@@ -151,7 +151,7 @@ contains
           ! Boucle spatiale selon l'axe horizontal X (accès contigu colonne-major)
           do i = 1, mesh%nx_local
              ! Affectation et calcul numérique
-             write(vtr_unit, '(ES16.8," ")', advance="no") fields%C(i, j)
+             write(vtr_unit, '(ES18.8E3," ")', advance="no") fields%C(i, j)
           end do
           write(vtr_unit, *)
        end do
@@ -162,7 +162,7 @@ contains
           write(vtr_unit, '(A)') '        <DataArray type="Float64" Name="PhaseIndicator_Smoothed" format="ascii">'
           do j = 1, mesh%ny_local
              do i = 1, mesh%nx_local
-                write(vtr_unit, '(ES16.8," ")', advance="no") fields%C_s(i, j)
+                write(vtr_unit, '(ES18.8E3," ")', advance="no") fields%C_s(i, j)
              end do
              write(vtr_unit, *)
           end do
@@ -176,7 +176,7 @@ contains
           ! Boucle spatiale selon l'axe horizontal X (accès contigu colonne-major)
           do i = 1, mesh%nx_local
              ! Affectation et calcul numérique
-             write(vtr_unit, '(ES16.8," ")', advance="no") fields%p(i, j)
+             write(vtr_unit, '(ES18.8E3," ")', advance="no") fields%p(i, j)
           end do
           write(vtr_unit, *)
        end do
@@ -189,7 +189,7 @@ contains
           ! Boucle spatiale selon l'axe horizontal X (accès contigu colonne-major)
           do i = 1, mesh%nx_local
              ! Affectation et calcul numérique
-             write(vtr_unit, '(ES16.8," ")', advance="no") fields%rho(i, j)
+             write(vtr_unit, '(ES18.8E3," ")', advance="no") fields%rho(i, j)
           end do
           write(vtr_unit, *)
        end do
@@ -202,11 +202,22 @@ contains
           ! Boucle spatiale selon l'axe horizontal X (accès contigu colonne-major)
           do i = 1, mesh%nx_local
              ! Affectation et calcul numérique
-             write(vtr_unit, '(ES16.8," ")', advance="no") fields%mu(i, j)
+             write(vtr_unit, '(ES18.8E3," ")', advance="no") fields%mu(i, j)
           end do
           write(vtr_unit, *)
        end do
        write(vtr_unit, '(A)') '        </DataArray>'
+
+       if (allocated(fields%mu_t)) then
+          write(vtr_unit, '(A)') '        <DataArray type="Float64" Name="TurbulentViscosity" format="ascii">'
+          do j = 1, mesh%ny_local
+             do i = 1, mesh%nx_local
+                write(vtr_unit, '(ES18.8E3," ")', advance="no") fields%mu_t(i, j)
+             end do
+             write(vtr_unit, *)
+          end do
+          write(vtr_unit, '(A)') '        </DataArray>'
+       end if
 
        ! Divergence div(u)
        write(vtr_unit, '(A)') '        <DataArray type="Float64" Name="Divergence" format="ascii">'
@@ -218,7 +229,7 @@ contains
              div_val = (fields%u(i + 1, j) - fields%u(i, j)) / mesh%dx + &
                        (fields%v(i, j + 1) - fields%v(i, j)) / mesh%dy
              ! Affectation et calcul numérique
-             write(vtr_unit, '(ES16.8," ")', advance="no") div_val
+             write(vtr_unit, '(ES18.8E3," ")', advance="no") div_val
           end do
           write(vtr_unit, *)
        end do
@@ -231,18 +242,62 @@ contains
           ! Boucle spatiale selon l'axe horizontal X (accès contigu colonne-major)
           do i = 1, mesh%nx_local
              ! Affectation et calcul numérique
-             write(vtr_unit, '(ES16.8," ")', advance="no") fields%T(i, j)
+             write(vtr_unit, '(ES18.8E3," ")', advance="no") fields%T(i, j)
           end do
           write(vtr_unit, *)
        end do
        write(vtr_unit, '(A)') '        </DataArray>'
+
+       if (allocated(fields%phi)) then
+          write(vtr_unit, '(A)') '        <DataArray type="Float64" Name="Scalar_Phi" format="ascii">'
+          do j = 1, mesh%ny_local
+             do i = 1, mesh%nx_local
+                write(vtr_unit, '(ES18.8E3," ")', advance="no") fields%phi(i, j)
+             end do
+             write(vtr_unit, *)
+          end do
+          write(vtr_unit, '(A)') '        </DataArray>'
+       end if
+
+       if (allocated(fields%S)) then
+          write(vtr_unit, '(A)') '        <DataArray type="Float64" Name="Scalar_S" format="ascii">'
+          do j = 1, mesh%ny_local
+             do i = 1, mesh%nx_local
+                write(vtr_unit, '(ES18.8E3," ")', advance="no") fields%S(i, j)
+             end do
+             write(vtr_unit, *)
+          end do
+          write(vtr_unit, '(A)') '        </DataArray>'
+       end if
+
+       if (allocated(fields%phi_exact)) then
+          write(vtr_unit, '(A)') '        <DataArray type="Float64" Name="Phi_exact" format="ascii">'
+          do j = 1, mesh%ny_local
+             do i = 1, mesh%nx_local
+                write(vtr_unit, '(ES18.8E3," ")', advance="no") fields%phi_exact(i, j)
+             end do
+             write(vtr_unit, *)
+          end do
+          write(vtr_unit, '(A)') '        </DataArray>'
+       end if
+
+       if (allocated(fields%phi_err)) then
+          write(vtr_unit, '(A)') '        <DataArray type="Float64" Name="Phi_err" format="ascii">'
+          do j = 1, mesh%ny_local
+             do i = 1, mesh%nx_local
+                write(vtr_unit, '(ES18.8E3," ")', advance="no") fields%phi_err(i, j)
+             end do
+             write(vtr_unit, *)
+          end do
+          write(vtr_unit, '(A)') '        </DataArray>'
+       end if
 
        ! Curvature kappa
        if (allocated(fields%curvature)) then
           write(vtr_unit, '(A)') '        <DataArray type="Float64" Name="Curvature" format="ascii">'
           do j = 1, mesh%ny_local
              do i = 1, mesh%nx_local
-                write(vtr_unit, '(ES16.8," ")', advance="no") fields%curvature(i, j)
+                write(vtr_unit, '(ES18.8E3," ")', advance="no") fields%curvature(i, j)
              end do
              write(vtr_unit, *)
           end do
@@ -260,7 +315,7 @@ contains
              ! Affectation et calcul numérique
              vc = 0.5_dp * (fields%v(i, j) + fields%v(i, j + 1))
              ! Affectation et calcul numérique
-             write(vtr_unit, '(ES16.8," ",ES16.8," 0.0 ")', advance="no") uc, vc
+             write(vtr_unit, '(ES18.8E3," ",ES18.8E3," 0.0 ")', advance="no") uc, vc
           end do
           write(vtr_unit, *)
        end do
@@ -274,7 +329,7 @@ contains
        ! Boucle spatiale selon l'axe horizontal X (accès contigu colonne-major)
        do i = 0, mesh%nx_local
           ! Affectation et calcul numérique
-          write(vtr_unit, '(ES16.8," ")', advance="no") real(mesh%i_start_global - 1 + i, dp) * mesh%dx
+          write(vtr_unit, '(ES18.8E3," ")', advance="no") real(mesh%i_start_global - 1 + i, dp) * mesh%dx
        end do
        write(vtr_unit, *)
        write(vtr_unit, '(A)') '        </DataArray>'
@@ -284,7 +339,7 @@ contains
        ! Boucle spatiale sur les cellules locales selon l'axe vertical Y (ordonnées)
        do j = 0, mesh%ny_local
           ! Affectation et calcul numérique
-          write(vtr_unit, '(ES16.8," ")', advance="no") real(mesh%j_start_global - 1 + j, dp) * mesh%dy
+          write(vtr_unit, '(ES18.8E3," ")', advance="no") real(mesh%j_start_global - 1 + j, dp) * mesh%dy
        end do
        write(vtr_unit, *)
        write(vtr_unit, '(A)') '        </DataArray>'
@@ -344,10 +399,25 @@ contains
           write(pvtr_unit, '(A)') '      <PDataArray type="Float64" Name="Density"/>'
           ! Affectation et calcul numérique
           write(pvtr_unit, '(A)') '      <PDataArray type="Float64" Name="Viscosity"/>'
+          if (allocated(fields%mu_t)) then
+             write(pvtr_unit, '(A)') '      <PDataArray type="Float64" Name="TurbulentViscosity"/>'
+          end if
           ! Affectation et calcul numérique
           write(pvtr_unit, '(A)') '      <PDataArray type="Float64" Name="Divergence"/>'
           ! Affectation et calcul numérique
           write(pvtr_unit, '(A)') '      <PDataArray type="Float64" Name="Temperature"/>'
+          if (allocated(fields%phi)) then
+             write(pvtr_unit, '(A)') '      <PDataArray type="Float64" Name="Scalar_Phi"/>'
+          end if
+          if (allocated(fields%S)) then
+             write(pvtr_unit, '(A)') '      <PDataArray type="Float64" Name="Scalar_S"/>'
+          end if
+          if (allocated(fields%phi_exact)) then
+             write(pvtr_unit, '(A)') '      <PDataArray type="Float64" Name="Phi_exact"/>'
+          end if
+          if (allocated(fields%phi_err)) then
+             write(pvtr_unit, '(A)') '      <PDataArray type="Float64" Name="Phi_err"/>'
+          end if
           if (allocated(fields%curvature)) then
              write(pvtr_unit, '(A)') '      <PDataArray type="Float64" Name="Curvature"/>'
           end if

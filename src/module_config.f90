@@ -7,7 +7,8 @@ module module_config
   implicit none
   private
 
-  public :: bc_t, config_t, load_config_from_json
+  public :: bc_t, obstacle_t, scalar_source_t, scalar_transport_config_t, sediment_config_t, turbulence_config_t
+  public :: vsm_config_t, scalar_rotation_config_t, config_t, load_config_from_json
 
   type :: bc_t
      ! Déclaration de variable locale / paramètre de calcul
@@ -26,7 +27,134 @@ module module_config
      integer  :: thermal_type = THERMAL_NEUMANN
      ! Déclaration de variable locale / paramètre de calcul
      real(dp) :: T = 0.0_dp
+     ! Extensions Palier P2 : scalaire passif phi & hauteur d'eau libre à la frontière
+     integer  :: phi_type = BC_NEUMANN
+     real(dp) :: phi_val = 0.0_dp
+     character(len=32) :: phi_profile = "UNIFORM"
+     real(dp) :: phi_center = 0.5_dp
+     real(dp) :: phi_width = 0.08_dp
+     real(dp) :: water_height = -1.0_dp
+     ! Extensions Palier P3 : concentration sédimentaire S à la frontière
+     integer  :: S_type = BC_NEUMANN
+     real(dp) :: S_val = 0.0_dp
+     character(len=32) :: S_profile = "UNIFORM"
+     real(dp) :: S_center = 0.5_dp
+     real(dp) :: S_width = 0.08_dp
   end type bc_t
+
+  type :: obstacle_t
+     integer  :: obs_type = OBS_NONE
+     real(dp) :: x0 = 0.0_dp, y0 = 0.0_dp, x1 = 0.0_dp, y1 = 0.0_dp
+     real(dp) :: xc = 0.0_dp, yc = 0.0_dp, radius = 0.0_dp
+     real(dp) :: permeability = 1.0e-40_dp
+  end type obstacle_t
+
+  type :: scalar_source_t
+     character(len=32) :: stype = "BOX"
+     real(dp) :: x0 = 0.0_dp, y0 = 0.0_dp, x1 = 0.0_dp, y1 = 0.0_dp
+     real(dp) :: xc = 0.0_dp, yc = 0.0_dp, radius = 0.05_dp
+     real(dp) :: rate = 0.0_dp
+     real(dp) :: t_start = 0.0_dp, t_end = 1.0e30_dp
+  end type scalar_source_t
+
+  type :: scalar_transport_config_t
+     logical :: enabled = .false.
+     character(len=32) :: field_name = "Scalar_Phi"
+     character(len=32) :: scheme = "VSM_CVI"
+     real(dp) :: diffusivity = 1.0e-5_dp
+     logical :: phase_confined = .true.
+     real(dp) :: water_threshold = 0.5_dp
+     logical :: mask_obstacles = .true.
+     logical :: drop_outflow_particles = .true.
+     logical :: write_diagnostics = .true.
+     real(dp) :: ic_value = 0.0_dp
+     character(len=32) :: ic_type = "ZERO"
+     real(dp) :: ic_x0 = 0.0_dp, ic_y0 = 0.0_dp, ic_x1 = 0.0_dp, ic_y1 = 0.0_dp
+     real(dp) :: ic_xc = 0.0_dp, ic_yc = 0.0_dp, ic_radius = 0.1_dp
+     type(scalar_source_t), allocatable :: sources(:)
+     real(dp), allocatable :: station_x(:)
+     logical :: clear_settling_top = .false.
+     logical :: combined_sediment_mode = .false.
+     logical :: combined_bed_out = .false.
+  end type scalar_transport_config_t
+
+  type :: sediment_config_t
+     logical :: enabled = .false.
+     character(len=32) :: field_name = "Scalar_S"
+     character(len=32) :: scheme = "VSM_CVI"
+     character(len=32) :: buoyancy_mode = "BOUSSINESQ"
+     character(len=32) :: settling_model = "CONSTANT"
+     character(len=32) :: settling_splitting = "STRANG_VERTICAL"
+     character(len=32) :: viscosity_model = "CONSTANT"
+     real(dp) :: rho_s = 2650.0_dp
+     real(dp) :: beta_s = -1.0_dp
+     real(dp) :: S_ref = 0.0_dp
+     real(dp) :: S_max = 0.65_dp
+     real(dp) :: rz_exponent = 4.65_dp
+     real(dp) :: w_s0 = 0.0_dp
+     real(dp) :: diffusivity = 1.0e-5_dp
+     logical :: bed_flux_enabled = .true.
+     logical :: deposit_on_obstacles = .true.
+     real(dp) :: tau_cd = -1.0_dp
+     real(dp) :: tau_ce = 0.2_dp
+     real(dp) :: M_e = 0.0_dp
+     logical :: erodible_infinite_bed = .false.
+     real(dp) :: initial_bed_mass = 0.0_dp
+     logical :: phase_confined = .true.
+     real(dp) :: water_threshold = 0.5_dp
+     logical :: mask_obstacles = .true.
+     logical :: drop_outflow_particles = .true.
+     logical :: write_diagnostics = .true.
+     real(dp) :: ic_value = 0.0_dp
+     character(len=32) :: ic_type = "ZERO"
+     real(dp) :: ic_x0 = 0.0_dp, ic_y0 = 0.0_dp, ic_x1 = 0.0_dp, ic_y1 = 0.0_dp
+     real(dp) :: ic_xc = 0.0_dp, ic_yc = 0.0_dp, ic_radius = 0.1_dp
+     type(scalar_source_t), allocatable :: sources(:)
+     real(dp), allocatable :: station_x(:)
+  end type sediment_config_t
+
+  type :: turbulence_config_t
+     logical :: enabled = .false.
+     character(len=32) :: model = "WALE"
+     real(dp) :: C_s = 0.17_dp
+     real(dp) :: C_w = 0.325_dp
+     real(dp) :: C_v = 0.07_dp
+     real(dp) :: Pr_t = 0.9_dp
+     real(dp) :: Sc_t_phi = 0.7_dp
+     real(dp) :: Sc_t_S = 0.7_dp
+     character(len=32) :: wall_damping = "NONE"
+     logical :: two_phase_water_only = .true.
+     logical :: buoyancy_damping = .false.
+     real(dp) :: u_star = 0.0_dp
+     real(dp) :: channel_height = 0.0_dp
+     character(len=32) :: wall_stress_model = "VISCOUS"
+     real(dp) :: bed_Cd = 0.0025_dp
+     logical :: fix_thermal_boussinesq_sign = .false.
+  end type turbulence_config_t
+
+  type :: vsm_config_t
+     logical           :: enabled             = .false.
+     integer           :: ppdpc               = 4
+     character(len=32) :: advection_scheme    = "CVI_RK2"
+     character(len=32) :: time_splitting      = "SOS"
+     character(len=32) :: diffusion_time      = "CRANK_NICOLSON"
+     character(len=32) :: reseeding_mode      = "SUBQUADRANT_2X2"
+     integer           :: max_per_quadrant    = 8
+     logical           :: write_particles_vtk = .false.
+  end type vsm_config_t
+
+  type :: scalar_rotation_config_t
+     real(dp)          :: omega         = 0.5_dp * PI
+     real(dp)          :: rot_center_x  = 0.5_dp
+     real(dp)          :: rot_center_y  = 0.5_dp
+     real(dp)          :: peak_center_x = 0.5_dp
+     real(dp)          :: peak_center_y = 0.75_dp
+     real(dp)          :: peak_radius   = 0.1_dp
+     real(dp)          :: diffusivity   = 1.0e-6_dp
+     real(dp)          :: dom_radius    = 0.5_dp
+     integer           :: bessel_modes  = 200
+     character(len=32) :: scheme        = "VSM_CVI"
+  end type scalar_rotation_config_t
 
   type :: config_t
      ! Déclaration de variable locale / paramètre de calcul
@@ -117,16 +245,13 @@ module module_config
      ! Boundary conditions
      type(bc_t) :: bc_left, bc_right, bc_bottom, bc_top
 
-     ! Immersed boundary obstacle
+     ! Immersed boundary obstacle (compatibilité ascendante + tableau multi-obstacles P2)
      logical  :: obs_enabled = .false.
-     ! Déclaration de variable locale / paramètre de calcul
      integer  :: obs_type = OBS_NONE
-     ! Déclaration de variable locale / paramètre de calcul
      real(dp) :: obs_x0 = 0.0_dp, obs_y0 = 0.0_dp, obs_x1 = 0.0_dp, obs_y1 = 0.0_dp
-     ! Déclaration de variable locale / paramètre de calcul
      real(dp) :: obs_xc = 0.0_dp, obs_yc = 0.0_dp, obs_radius = 0.0_dp
-     ! Déclaration de variable locale / paramètre de calcul
      real(dp) :: obs_perm = 1.0e-40_dp
+     type(obstacle_t), allocatable :: obstacles(:)
 
      ! Initial conditions
      integer  :: ic_type = IC_UNIFORM
@@ -181,6 +306,13 @@ module module_config
      integer  :: log_interval = 10
      ! Déclaration de variable locale / paramètre de calcul
      logical  :: write_csv = .true.
+
+     ! Transport scalaire VSM-CVI et benchmark rotation solide (Paliers P1/P2/P3)
+     type(vsm_config_t)             :: vsm
+     type(scalar_rotation_config_t) :: scalar_rotation
+     type(scalar_transport_config_t):: scalar_transport
+     type(sediment_config_t)        :: sediment
+     type(turbulence_config_t)      :: turbulence
   end type config_t
 
 contains
@@ -252,6 +384,40 @@ contains
     call json_get_real(buf, trim(prefix) // ".T", bc%T, 0.0_dp)
     ! Appel de sous-programme modulaire
     call json_get_real(buf, trim(prefix) // ".T_val", bc%T, bc%T)
+
+    ! Palier P2 : condition limite scalaire passif phi & hauteur d'eau libre
+    call json_get_string(buf, trim(prefix) // ".phi_type", ttype_str, "NEUMANN")
+    if (trim(ttype_str) == "DIRICHLET") then
+       bc%phi_type = BC_DIRICHLET
+    else if (trim(ttype_str) == "PERIODIC") then
+       bc%phi_type = BC_PERIODIC
+    else if (trim(ttype_str) == "FREE_SLIP" .or. trim(ttype_str) == "FREESLIP") then
+       bc%phi_type = BC_FREESLIP
+    else
+       bc%phi_type = BC_NEUMANN
+    end if
+    call json_get_real(buf, trim(prefix) // ".phi", bc%phi_val, 0.0_dp)
+    call json_get_string(buf, trim(prefix) // ".phi_profile", bc%phi_profile, "UNIFORM")
+    call json_get_real(buf, trim(prefix) // ".phi_center", bc%phi_center, bc%jet_center)
+    call json_get_real(buf, trim(prefix) // ".phi_width", bc%phi_width, bc%jet_width)
+    call json_get_real(buf, trim(prefix) // ".water_height", bc%water_height, -1.0_dp)
+
+    ! Palier P3 : condition limite concentration sédimentaire S
+    call json_get_string(buf, trim(prefix) // ".S_type", ttype_str, "NEUMANN")
+    if (trim(ttype_str) == "DIRICHLET") then
+       bc%S_type = BC_DIRICHLET
+    else if (trim(ttype_str) == "PERIODIC") then
+       bc%S_type = BC_PERIODIC
+    else if (trim(ttype_str) == "FREE_SLIP" .or. trim(ttype_str) == "FREESLIP") then
+       bc%S_type = BC_FREESLIP
+    else
+       bc%S_type = BC_NEUMANN
+    end if
+    call json_get_real(buf, trim(prefix) // ".S", bc%S_val, 0.0_dp)
+    call json_get_real(buf, trim(prefix) // ".S_val", bc%S_val, bc%S_val)
+    call json_get_string(buf, trim(prefix) // ".S_profile", bc%S_profile, "UNIFORM")
+    call json_get_real(buf, trim(prefix) // ".S_center", bc%S_center, bc%jet_center)
+    call json_get_real(buf, trim(prefix) // ".S_width", bc%S_width, bc%jet_width)
   end subroutine parse_bc
 
   ! [Procédure/Module] subroutine load_config_from_json
@@ -458,9 +624,68 @@ contains
     ! Appel de sous-programme modulaire
     call parse_bc(buf, "boundary_conditions.top", cfg%bc_top)
 
-    ! Obstacles
-    call json_get_obstacle(buf, cfg%obs_type, cfg%obs_x0, cfg%obs_y0, cfg%obs_x1, cfg%obs_y1, &
-                           cfg%obs_xc, cfg%obs_yc, cfg%obs_radius, cfg%obs_perm, cfg%obs_enabled)
+    ! Obstacles (multi-obstacles P2 + rétrocompatibilité obs_*)
+    block
+      character(len=:), allocatable :: arr_str
+      character(len=:), allocatable :: objs(:)
+      character(len=32) :: otype_str
+      logical :: arr_found
+      integer :: n_obs, k_o
+
+      call json_find_array_slice(buf, "obstacles", arr_str, arr_found)
+      if (arr_found) then
+         call json_extract_objects(arr_str, objs, n_obs)
+         if (n_obs > 0) then
+            allocate(cfg%obstacles(n_obs))
+            do k_o = 1, n_obs
+               call json_get_string(objs(k_o), "type", otype_str, "")
+               if (trim(otype_str) == "BOX") then
+                  cfg%obstacles(k_o)%obs_type = OBS_BOX
+               else if (trim(otype_str) == "CYLINDER") then
+                  cfg%obstacles(k_o)%obs_type = OBS_CYLINDER
+               else
+                  cfg%obstacles(k_o)%obs_type = OBS_NONE
+               end if
+               call json_get_real(objs(k_o), "x0", cfg%obstacles(k_o)%x0, 0.0_dp)
+               call json_get_real(objs(k_o), "y0", cfg%obstacles(k_o)%y0, 0.0_dp)
+               call json_get_real(objs(k_o), "x1", cfg%obstacles(k_o)%x1, 0.0_dp)
+               call json_get_real(objs(k_o), "y1", cfg%obstacles(k_o)%y1, 0.0_dp)
+               call json_get_real(objs(k_o), "xc", cfg%obstacles(k_o)%xc, 0.0_dp)
+               call json_get_real(objs(k_o), "yc", cfg%obstacles(k_o)%yc, 0.0_dp)
+               call json_get_real(objs(k_o), "radius", cfg%obstacles(k_o)%radius, 0.0_dp)
+               call json_get_real(objs(k_o), "permeability", cfg%obstacles(k_o)%permeability, 1.0e-40_dp)
+            end do
+            cfg%obs_enabled = .true.
+            cfg%obs_type    = cfg%obstacles(1)%obs_type
+            cfg%obs_x0      = cfg%obstacles(1)%x0
+            cfg%obs_y0      = cfg%obstacles(1)%y0
+            cfg%obs_x1      = cfg%obstacles(1)%x1
+            cfg%obs_y1      = cfg%obstacles(1)%y1
+            cfg%obs_xc      = cfg%obstacles(1)%xc
+            cfg%obs_yc      = cfg%obstacles(1)%yc
+            cfg%obs_radius  = cfg%obstacles(1)%radius
+            cfg%obs_perm    = cfg%obstacles(1)%permeability
+         end if
+      end if
+      if (.not. allocated(cfg%obstacles)) then
+         call json_get_obstacle(buf, cfg%obs_type, cfg%obs_x0, cfg%obs_y0, cfg%obs_x1, cfg%obs_y1, &
+                                cfg%obs_xc, cfg%obs_yc, cfg%obs_radius, cfg%obs_perm, cfg%obs_enabled)
+         if (cfg%obs_enabled) then
+            allocate(cfg%obstacles(1))
+            cfg%obstacles(1)%obs_type     = cfg%obs_type
+            cfg%obstacles(1)%x0           = cfg%obs_x0
+            cfg%obstacles(1)%y0           = cfg%obs_y0
+            cfg%obstacles(1)%x1           = cfg%obs_x1
+            cfg%obstacles(1)%y1           = cfg%obs_y1
+            cfg%obstacles(1)%xc           = cfg%obs_xc
+            cfg%obstacles(1)%yc           = cfg%obs_yc
+            cfg%obstacles(1)%radius       = cfg%obs_radius
+            cfg%obstacles(1)%permeability = cfg%obs_perm
+         else
+            allocate(cfg%obstacles(0))
+         end if
+      end if
+    end block
 
     ! Initial condition
     call json_get_string(buf, "initial_condition.type", str_val, "")
@@ -727,6 +952,170 @@ contains
     call json_get_int(buf, "output.log_interval", cfg%log_interval, 10)
     ! Appel de sous-programme modulaire
     call json_get_bool(buf, "output.write_csv_history", cfg%write_csv, .true.)
+
+    ! Transport scalaire VSM-CVI et benchmark rotation solide (Palier P1)
+    call json_get_bool(buf,   "vsm.enabled",             cfg%vsm%enabled,             cfg%vsm%enabled)
+    call json_get_int(buf,    "vsm.ppdpc",               cfg%vsm%ppdpc,               cfg%vsm%ppdpc)
+    call json_get_string(buf, "vsm.advection_scheme",    cfg%vsm%advection_scheme,    cfg%vsm%advection_scheme)
+    call json_get_string(buf, "vsm.time_splitting",      cfg%vsm%time_splitting,      cfg%vsm%time_splitting)
+    call json_get_string(buf, "vsm.diffusion_time",      cfg%vsm%diffusion_time,      cfg%vsm%diffusion_time)
+    call json_get_string(buf, "vsm.reseeding_mode",      cfg%vsm%reseeding_mode,      cfg%vsm%reseeding_mode)
+    call json_get_int(buf,    "vsm.max_per_quadrant",    cfg%vsm%max_per_quadrant,    cfg%vsm%max_per_quadrant)
+    call json_get_bool(buf,   "vsm.write_particles_vtk", cfg%vsm%write_particles_vtk, cfg%vsm%write_particles_vtk)
+
+    call json_get_real(buf,   "scalar_rotation.omega",         cfg%scalar_rotation%omega,         cfg%scalar_rotation%omega)
+    call json_get_real(buf,   "scalar_rotation.rot_center_x",  cfg%scalar_rotation%rot_center_x,  cfg%scalar_rotation%rot_center_x)
+    call json_get_real(buf,   "scalar_rotation.rot_center_y",  cfg%scalar_rotation%rot_center_y,  cfg%scalar_rotation%rot_center_y)
+    call json_get_real(buf,   "scalar_rotation.peak_center_x", cfg%scalar_rotation%peak_center_x, cfg%scalar_rotation%peak_center_x)
+    call json_get_real(buf,   "scalar_rotation.peak_center_y", cfg%scalar_rotation%peak_center_y, cfg%scalar_rotation%peak_center_y)
+    call json_get_real(buf,   "scalar_rotation.peak_radius",   cfg%scalar_rotation%peak_radius,   cfg%scalar_rotation%peak_radius)
+    call json_get_real(buf,   "scalar_rotation.diffusivity",   cfg%scalar_rotation%diffusivity,   cfg%scalar_rotation%diffusivity)
+    call json_get_real(buf,   "scalar_rotation.dom_radius",    cfg%scalar_rotation%dom_radius,    cfg%scalar_rotation%dom_radius)
+    call json_get_int(buf,    "scalar_rotation.bessel_modes",  cfg%scalar_rotation%bessel_modes,  cfg%scalar_rotation%bessel_modes)
+    call json_get_string(buf, "scalar_rotation.scheme",        cfg%scalar_rotation%scheme,        cfg%scalar_rotation%scheme)
+
+    ! Transport scalaire couplé (Palier P2)
+    call json_get_bool(buf,   "scalar_transport.enabled",                cfg%scalar_transport%enabled,                .false.)
+    call json_get_string(buf, "scalar_transport.field_name",             cfg%scalar_transport%field_name,             "Scalar_Phi")
+    call json_get_string(buf, "scalar_transport.scheme",                 cfg%scalar_transport%scheme,                 "VSM_CVI")
+    call json_get_real(buf,   "scalar_transport.diffusivity",            cfg%scalar_transport%diffusivity,            1.0e-5_dp)
+    call json_get_bool(buf,   "scalar_transport.phase_confined",         cfg%scalar_transport%phase_confined,         .true.)
+    call json_get_real(buf,   "scalar_transport.water_threshold",        cfg%scalar_transport%water_threshold,        0.5_dp)
+    call json_get_bool(buf,   "scalar_transport.mask_obstacles",         cfg%scalar_transport%mask_obstacles,         .true.)
+    call json_get_bool(buf,   "scalar_transport.drop_outflow_particles", cfg%scalar_transport%drop_outflow_particles, .true.)
+    call json_get_bool(buf,   "scalar_transport.write_diagnostics",      cfg%scalar_transport%write_diagnostics,      .true.)
+    call json_get_real(buf,   "scalar_transport.ic_value",               cfg%scalar_transport%ic_value,               0.0_dp)
+    call json_get_string(buf, "scalar_transport.ic_type",                cfg%scalar_transport%ic_type,                "ZERO")
+    call json_get_real(buf,   "scalar_transport.ic_x0",                  cfg%scalar_transport%ic_x0,                  0.0_dp)
+    call json_get_real(buf,   "scalar_transport.ic_y0",                  cfg%scalar_transport%ic_y0,                  0.0_dp)
+    call json_get_real(buf,   "scalar_transport.ic_x1",                  cfg%scalar_transport%ic_x1,                  0.0_dp)
+    call json_get_real(buf,   "scalar_transport.ic_y1",                  cfg%scalar_transport%ic_y1,                  0.0_dp)
+    call json_get_real(buf,   "scalar_transport.ic_xc",                  cfg%scalar_transport%ic_xc,                  0.0_dp)
+    call json_get_real(buf,   "scalar_transport.ic_yc",                  cfg%scalar_transport%ic_yc,                  0.0_dp)
+    call json_get_real(buf,   "scalar_transport.ic_radius",              cfg%scalar_transport%ic_radius,              0.1_dp)
+    block
+      character(len=:), allocatable :: arr_str
+      character(len=:), allocatable :: src_objs(:)
+      logical :: arr_found
+      integer :: n_src, k_s, n_stn
+
+      call json_find_array_slice(buf, "scalar_transport.sources", arr_str, arr_found)
+      if (arr_found) then
+         call json_extract_objects(arr_str, src_objs, n_src)
+         allocate(cfg%scalar_transport%sources(n_src))
+         do k_s = 1, n_src
+            call json_get_string(src_objs(k_s), "type",    cfg%scalar_transport%sources(k_s)%stype,   "BOX")
+            call json_get_real(src_objs(k_s),   "x0",      cfg%scalar_transport%sources(k_s)%x0,      0.0_dp)
+            call json_get_real(src_objs(k_s),   "y0",      cfg%scalar_transport%sources(k_s)%y0,      0.0_dp)
+            call json_get_real(src_objs(k_s),   "x1",      cfg%scalar_transport%sources(k_s)%x1,      0.0_dp)
+            call json_get_real(src_objs(k_s),   "y1",      cfg%scalar_transport%sources(k_s)%y1,      0.0_dp)
+            call json_get_real(src_objs(k_s),   "xc",      cfg%scalar_transport%sources(k_s)%xc,      0.0_dp)
+            call json_get_real(src_objs(k_s),   "yc",      cfg%scalar_transport%sources(k_s)%yc,      0.0_dp)
+            call json_get_real(src_objs(k_s),   "radius",  cfg%scalar_transport%sources(k_s)%radius,  0.05_dp)
+            call json_get_real(src_objs(k_s),   "rate",    cfg%scalar_transport%sources(k_s)%rate,    0.0_dp)
+            call json_get_real(src_objs(k_s),   "t_start", cfg%scalar_transport%sources(k_s)%t_start, 0.0_dp)
+            call json_get_real(src_objs(k_s),   "t_end",   cfg%scalar_transport%sources(k_s)%t_end,   1.0e30_dp)
+         end do
+      else
+         allocate(cfg%scalar_transport%sources(0))
+      end if
+
+      call json_find_array_slice(buf, "scalar_transport.station_x", arr_str, arr_found)
+      if (arr_found) then
+         call json_extract_real_array(arr_str, cfg%scalar_transport%station_x, n_stn)
+      else
+         allocate(cfg%scalar_transport%station_x(0))
+      end if
+    end block
+
+    ! Transport de sédiments & courants de turbidité (Palier P3)
+    call json_get_bool(buf,   "sediment.enabled",                cfg%sediment%enabled,                .false.)
+    call json_get_string(buf, "sediment.field_name",             cfg%sediment%field_name,             "Scalar_S")
+    call json_get_string(buf, "sediment.scheme",                 cfg%sediment%scheme,                 "VSM_CVI")
+    call json_get_string(buf, "sediment.buoyancy_mode",          cfg%sediment%buoyancy_mode,          "BOUSSINESQ")
+    call json_get_string(buf, "sediment.settling_model",         cfg%sediment%settling_model,         "CONSTANT")
+    call json_get_string(buf, "sediment.settling_splitting",     cfg%sediment%settling_splitting,     "STRANG_VERTICAL")
+    call json_get_string(buf, "sediment.viscosity_model",        cfg%sediment%viscosity_model,        "CONSTANT")
+    call json_get_real(buf,   "sediment.rho_s",                  cfg%sediment%rho_s,                  2650.0_dp)
+    call json_get_real(buf,   "sediment.beta_s",                 cfg%sediment%beta_s,                 -1.0_dp)
+    call json_get_real(buf,   "sediment.S_ref",                  cfg%sediment%S_ref,                  0.0_dp)
+    call json_get_real(buf,   "sediment.S_max",                  cfg%sediment%S_max,                  0.65_dp)
+    call json_get_real(buf,   "sediment.rz_exponent",            cfg%sediment%rz_exponent,            4.65_dp)
+    call json_get_real(buf,   "sediment.w_s0",                   cfg%sediment%w_s0,                   0.0_dp)
+    call json_get_real(buf,   "sediment.diffusivity",            cfg%sediment%diffusivity,            1.0e-5_dp)
+    call json_get_bool(buf,   "sediment.bed_flux_enabled",       cfg%sediment%bed_flux_enabled,       .true.)
+    call json_get_bool(buf,   "sediment.deposit_on_obstacles",   cfg%sediment%deposit_on_obstacles,   .true.)
+    call json_get_real(buf,   "sediment.tau_cd",                 cfg%sediment%tau_cd,                 -1.0_dp)
+    call json_get_real(buf,   "sediment.tau_ce",                 cfg%sediment%tau_ce,                 0.2_dp)
+    call json_get_real(buf,   "sediment.M_e",                    cfg%sediment%M_e,                    0.0_dp)
+    call json_get_bool(buf,   "sediment.erodible_infinite_bed",  cfg%sediment%erodible_infinite_bed,  .false.)
+    call json_get_real(buf,   "sediment.initial_bed_mass",       cfg%sediment%initial_bed_mass,       0.0_dp)
+    call json_get_bool(buf,   "sediment.phase_confined",         cfg%sediment%phase_confined,         .true.)
+    call json_get_real(buf,   "sediment.water_threshold",        cfg%sediment%water_threshold,        0.5_dp)
+    call json_get_bool(buf,   "sediment.mask_obstacles",         cfg%sediment%mask_obstacles,         .true.)
+    call json_get_bool(buf,   "sediment.drop_outflow_particles", cfg%sediment%drop_outflow_particles, .true.)
+    call json_get_bool(buf,   "sediment.write_diagnostics",      cfg%sediment%write_diagnostics,      .true.)
+    call json_get_real(buf,   "sediment.ic_value",               cfg%sediment%ic_value,               0.0_dp)
+    call json_get_string(buf, "sediment.ic_type",                cfg%sediment%ic_type,                "ZERO")
+    call json_get_real(buf,   "sediment.ic_x0",                  cfg%sediment%ic_x0,                  0.0_dp)
+    call json_get_real(buf,   "sediment.ic_y0",                  cfg%sediment%ic_y0,                  0.0_dp)
+    call json_get_real(buf,   "sediment.ic_x1",                  cfg%sediment%ic_x1,                  0.0_dp)
+    call json_get_real(buf,   "sediment.ic_y1",                  cfg%sediment%ic_y1,                  0.0_dp)
+    call json_get_real(buf,   "sediment.ic_xc",                  cfg%sediment%ic_xc,                  0.0_dp)
+    call json_get_real(buf,   "sediment.ic_yc",                  cfg%sediment%ic_yc,                  0.0_dp)
+    call json_get_real(buf,   "sediment.ic_radius",              cfg%sediment%ic_radius,              0.1_dp)
+    block
+      character(len=:), allocatable :: arr_str_s
+      character(len=:), allocatable :: src_objs_s(:)
+      logical :: arr_found_s
+      integer :: n_src_s, k_ss, n_stn_s
+
+      call json_find_array_slice(buf, "sediment.sources", arr_str_s, arr_found_s)
+      if (arr_found_s) then
+         call json_extract_objects(arr_str_s, src_objs_s, n_src_s)
+         allocate(cfg%sediment%sources(n_src_s))
+         do k_ss = 1, n_src_s
+            call json_get_string(src_objs_s(k_ss), "type",    cfg%sediment%sources(k_ss)%stype,   "BOX")
+            call json_get_real(src_objs_s(k_ss),   "x0",      cfg%sediment%sources(k_ss)%x0,      0.0_dp)
+            call json_get_real(src_objs_s(k_ss),   "y0",      cfg%sediment%sources(k_ss)%y0,      0.0_dp)
+            call json_get_real(src_objs_s(k_ss),   "x1",      cfg%sediment%sources(k_ss)%x1,      0.0_dp)
+            call json_get_real(src_objs_s(k_ss),   "y1",      cfg%sediment%sources(k_ss)%y1,      0.0_dp)
+            call json_get_real(src_objs_s(k_ss),   "xc",      cfg%sediment%sources(k_ss)%xc,      0.0_dp)
+            call json_get_real(src_objs_s(k_ss),   "yc",      cfg%sediment%sources(k_ss)%yc,      0.0_dp)
+            call json_get_real(src_objs_s(k_ss),   "radius",  cfg%sediment%sources(k_ss)%radius,  0.05_dp)
+            call json_get_real(src_objs_s(k_ss),   "rate",    cfg%sediment%sources(k_ss)%rate,    0.0_dp)
+            call json_get_real(src_objs_s(k_ss),   "t_start", cfg%sediment%sources(k_ss)%t_start, 0.0_dp)
+            call json_get_real(src_objs_s(k_ss),   "t_end",   cfg%sediment%sources(k_ss)%t_end,   1.0e30_dp)
+         end do
+      else
+         allocate(cfg%sediment%sources(0))
+      end if
+
+      call json_find_array_slice(buf, "sediment.station_x", arr_str_s, arr_found_s)
+      if (arr_found_s) then
+         call json_extract_real_array(arr_str_s, cfg%sediment%station_x, n_stn_s)
+      else
+         allocate(cfg%sediment%station_x(0))
+      end if
+    end block
+
+    ! Paramètres de turbulence sous-maille LES & diffusivités turbulentes (Palier P4)
+    call json_get_bool(buf,   "turbulence.enabled",                     cfg%turbulence%enabled,                     .false.)
+    call json_get_string(buf, "turbulence.model",                       cfg%turbulence%model,                       "WALE")
+    call json_get_real(buf,   "turbulence.C_s",                         cfg%turbulence%C_s,                         0.17_dp)
+    call json_get_real(buf,   "turbulence.C_w",                         cfg%turbulence%C_w,                         0.325_dp)
+    call json_get_real(buf,   "turbulence.C_v",                         cfg%turbulence%C_v,                         0.07_dp)
+    call json_get_real(buf,   "turbulence.Pr_t",                        cfg%turbulence%Pr_t,                        0.9_dp)
+    call json_get_real(buf,   "turbulence.Sc_t_phi",                    cfg%turbulence%Sc_t_phi,                    0.7_dp)
+    call json_get_real(buf,   "turbulence.Sc_t_S",                      cfg%turbulence%Sc_t_S,                      0.7_dp)
+    call json_get_string(buf, "turbulence.wall_damping",                cfg%turbulence%wall_damping,                "NONE")
+    call json_get_bool(buf,   "turbulence.two_phase_water_only",        cfg%turbulence%two_phase_water_only,        .true.)
+    call json_get_bool(buf,   "turbulence.buoyancy_damping",            cfg%turbulence%buoyancy_damping,            .false.)
+    call json_get_real(buf,   "turbulence.u_star",                      cfg%turbulence%u_star,                      0.0_dp)
+    call json_get_real(buf,   "turbulence.channel_height",              cfg%turbulence%channel_height,              0.0_dp)
+    call json_get_string(buf, "turbulence.wall_stress_model",           cfg%turbulence%wall_stress_model,           "VISCOUS")
+    call json_get_real(buf,   "turbulence.bed_Cd",                      cfg%turbulence%bed_Cd,                      0.0025_dp)
+    call json_get_bool(buf,   "turbulence.fix_thermal_boussinesq_sign", cfg%turbulence%fix_thermal_boussinesq_sign, .false.)
   end subroutine load_config_from_json
 
 end module module_config

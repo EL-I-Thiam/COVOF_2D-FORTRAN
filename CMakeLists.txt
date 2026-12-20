@@ -20,6 +20,7 @@ set(SOURCES
     src/module_interface_reconstruction.f90
     src/module_markers.f90
     src/module_interface_vof.f90
+    src/module_scalar_vsm.f90
     src/module_navier_stokes.f90
     src/module_linear_solvers.f90
     src/module_vtk_writer.f90
