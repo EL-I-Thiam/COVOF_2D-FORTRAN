@@ -3386,19 +3386,18 @@ contains
 
     type(vsm_config_t) :: cfg_use
     integer  :: nx, ny, ppd, max_q, i, j, ci, cj, ip, q, a, b, best_a, best_b, di, dj, s_bin, i_est, qi
-    integer  :: ni, nj, best_i, best_j, local_cross, global_cross, pos_idx, ierr, qq, d_q, d_pos, total_c
-    real(dp) :: dx, dy, xc, yc, wx_def, wy_def, eps_wall, y_lo_merge, px0, px1, py1, bx0, bx1
+    integer  :: ni, nj, best_i, best_j, local_cross, global_cross, pos_idx, ierr, qq, d_q, d_pos, total_c, n_rows, r, s
+    real(dp) :: dx, dy, xc, yc, wx_def, wy_def, eps_wall, px0, px1, py1, bx0, bx1, scale_xy
     real(dp) :: p_min, p_max, v_loc, ddx, ddy, d2, best_d2, wa, wb, w_sum, side, max_w, wp_d, m_sum
     real(dp) :: sx, sy, x_new, y_new, ph_new, cx, cy, best_dist, ox, oy, ov, theta_val
-    real(dp) :: xmin_p, xmax_p, ymin_p, ymax_p, cell_area, below_post, d_below
+    real(dp) :: xmin_p, xmax_p, ymin_p, ymax_p, cell_area, d_below, u_in, v_in, h_in, w_row, h_row, phi_b
     logical  :: computed_bounds, any_act, pure_air, in_solid, found_fluid, track_bottom_out, moved_halo
-    logical  :: is_inlet_left, is_inlet_bottom, is_inlet_top, is_top_settling_clear, is_top_clear_cell, is_bot_out_cell, use_turb_g
-    logical  :: allow_bot_ghost, is_open_dir
+    logical  :: is_top_clear_cell, use_turb_g, is_open_dir
     integer(8) :: ops
 
     integer,  allocatable :: active_mask(:, :), cons_mask(:, :), cell_head(:, :), next_in_cell(:), q_idx(:, :), q_cnt(:)
     real(dp), allocatable :: num_acc(:, :), den_acc(:, :), vol_p2g(:, :), phi_star(:, :), gamma_eff(:, :)
-    real(dp), allocatable :: col_ymax(:), p_below_pre(:), adv_row(:, :)
+    real(dp), allocatable :: adv_row(:, :)
 
     nx = mesh%nx_local
     ny = mesh%ny_local
@@ -3502,8 +3501,6 @@ contains
 
           is_top_clear_cell = (s_cfg%clear_settling_top .and. j == ny .and. mesh%is_boundary_top .and. &
                                cfg%bc_top%phi_type /= BC_DIRICHLET)
-          y_lo_merge = merge(y_face(mesh, 1) - 0.5_dp * wy_def, y_face(mesh, j), &
-                             s_cfg%combined_sediment_mode .and. s_cfg%combined_bed_out .and. j == 1 .and. mesh%is_boundary_bottom)
 
           do q = 1, 4
              if (q_cnt(q) > max_q) then
@@ -3529,25 +3526,31 @@ contains
                    w_sum = wa + wb
                    if (w_sum > 1.0e-30_dp) then
                       m_sum = wa * solver%particles(a)%phi + wb * solver%particles(b)%phi
-                      solver%particles(a)%x = max(x_face(mesh, i), min(x_face(mesh, i+1), &
-                           (wa * solver%particles(a)%x + wb * solver%particles(b)%x) / w_sum))
-                      solver%particles(a)%y = max(y_lo_merge, min(y_face(mesh, j+1), &
-                           (wa * solver%particles(a)%y + wb * solver%particles(b)%y) / w_sum))
-                      side = sqrt(w_sum)
-                      if (s_cfg%combined_sediment_mode) then
-                         solver%particles(a)%wx = min(wx_def, side)
-                         solver%particles(a)%wy = min(wy_def, side)
-                         solver%particles(a)%phi = m_sum / max(1.0e-30_dp, &
-                              solver%particles(a)%wx * solver%particles(a)%wy)
-                         if (.not. s_cfg%combined_bed_out) then
-                            solver%particles(a)%y = max(y_face(mesh, j) + 0.5_dp * solver%particles(a)%wy, &
-                                 min(y_face(mesh, j+1) - 0.5_dp * solver%particles(a)%wy, solver%particles(a)%y))
-                         end if
+                      if (abs(solver%particles(a)%wx - solver%particles(b)%wx) <= 1.0e-12_dp * dx .and. &
+                          w_sum <= solver%particles(a)%wx * dy * (1.0_dp + 1.0e-12_dp)) then
+                         solver%particles(a)%wy = min(dy, w_sum / max(1.0e-30_dp, solver%particles(a)%wx))
+                      else if (abs(solver%particles(a)%wy - solver%particles(b)%wy) <= 1.0e-12_dp * dy .and. &
+                               w_sum <= solver%particles(a)%wy * dx * (1.0_dp + 1.0e-12_dp)) then
+                         solver%particles(a)%wx = min(dx, w_sum / max(1.0e-30_dp, solver%particles(a)%wy))
                       else
-                         solver%particles(a)%wx = side
-                         solver%particles(a)%wy = side
-                         solver%particles(a)%phi = m_sum / w_sum
+                         scale_xy = sqrt(w_sum / max(1.0e-30_dp, dx * dy))
+                         solver%particles(a)%wx = min(dx, dx * scale_xy)
+                         solver%particles(a)%wy = min(dy, dy * scale_xy)
+                         if (solver%particles(a)%wx * solver%particles(a)%wy < w_sum - 1.0e-30_dp) then
+                            if (solver%particles(a)%wx >= dx * (1.0_dp - 1.0e-12_dp)) then
+                               solver%particles(a)%wy = min(dy, w_sum / max(1.0e-30_dp, solver%particles(a)%wx))
+                            else if (solver%particles(a)%wy >= dy * (1.0_dp - 1.0e-12_dp)) then
+                               solver%particles(a)%wx = min(dx, w_sum / max(1.0e-30_dp, solver%particles(a)%wy))
+                            end if
+                         end if
                       end if
+                      solver%particles(a)%phi = m_sum / max(1.0e-30_dp, solver%particles(a)%wx * solver%particles(a)%wy)
+                      solver%particles(a)%x = max(x_face(mesh, i) + 0.5_dp * solver%particles(a)%wx, &
+                                                  min(x_face(mesh, i+1) - 0.5_dp * solver%particles(a)%wx, &
+                                                      (wa * solver%particles(a)%x + wb * solver%particles(b)%x) / w_sum))
+                      solver%particles(a)%y = max(y_face(mesh, j) + 0.5_dp * solver%particles(a)%wy, &
+                                                  min(y_face(mesh, j+1) - 0.5_dp * solver%particles(a)%wy, &
+                                                      (wa * solver%particles(a)%y + wb * solver%particles(b)%y) / w_sum))
                    end if
                    solver%particles(b)%active = .false.
                    q_idx(best_b, q) = q_idx(q_cnt(q), q)
@@ -3562,149 +3565,58 @@ contains
                 x_new = xc + sx * dx
                 y_new = yc + sy * dy
 
-                is_inlet_left = (i == 1 .and. mesh%is_boundary_left .and. cfg%bc_left%phi_type == BC_DIRICHLET .and. &
-                                 fields_np1%u(1, j) > 0.0_dp .and. (pos_idx == 0 .or. pos_idx == 2))
-                is_inlet_bottom = (j == 1 .and. mesh%is_boundary_bottom .and. cfg%bc_bottom%phi_type == BC_DIRICHLET .and. &
-                                   fields_np1%v(i, 1) > 0.0_dp .and. (pos_idx == 0 .or. pos_idx == 1))
-                is_inlet_top = (j == ny .and. mesh%is_boundary_top .and. cfg%bc_top%phi_type == BC_DIRICHLET .and. &
-                                fields_np1%v(i, ny+1) < 0.0_dp .and. (pos_idx == 2 .or. pos_idx == 3))
-                is_top_settling_clear = (s_cfg%clear_settling_top .and. j == ny .and. mesh%is_boundary_top .and. &
-                                         cfg%bc_top%phi_type /= BC_DIRICHLET .and. &
-                                         fields_np1%v(i, ny+1) < 0.0_dp .and. (pos_idx == 2 .or. pos_idx == 3))
-
-                if (is_inlet_left) then
-                   ph_new = vsm_eval_boundary_scalar(cfg%bc_left, y_new)
-                   call ensure_vsm_capacity(solver, solver%count + 16)
-                   solver%count = solver%count + 1
-                   solver%particles(solver%count) = vsm_particle_t(x_new, y_new, ph_new, wx_def, wy_def, i, j, .true.)
-                   q_cnt(q) = 1; q_idx(1, q) = solver%count
-                   ops = ops + 1
-                else if (is_inlet_bottom) then
-                   ph_new = vsm_eval_boundary_scalar(cfg%bc_bottom, x_new)
-                   call ensure_vsm_capacity(solver, solver%count + 16)
-                   solver%count = solver%count + 1
-                   solver%particles(solver%count) = vsm_particle_t(x_new, y_new, ph_new, wx_def, wy_def, i, j, .true.)
-                   q_cnt(q) = 1; q_idx(1, q) = solver%count
-                   ops = ops + 1
-                else if (is_inlet_top) then
-                   ph_new = vsm_eval_boundary_scalar(cfg%bc_top, x_new)
-                   call ensure_vsm_capacity(solver, solver%count + 16)
-                   solver%count = solver%count + 1
-                   solver%particles(solver%count) = vsm_particle_t(x_new, y_new, ph_new, wx_def, wy_def, i, j, .true.)
-                   q_cnt(q) = 1; q_idx(1, q) = solver%count
-                   ops = ops + 1
-                else if (is_top_settling_clear) then
-                   call ensure_vsm_capacity(solver, solver%count + 16)
-                   solver%count = solver%count + 1
-                   solver%particles(solver%count) = vsm_particle_t(x_new, y_new, 0.0_dp, wx_def, wy_def, i, j, .true.)
-                   q_cnt(q) = 1; q_idx(1, q) = solver%count
-                   ops = ops + 1
-                else
-                   total_c = q_cnt(1) + q_cnt(2) + q_cnt(3) + q_cnt(4)
-                   if (total_c >= 2) then
-                      d_q = 1; d_pos = 1; max_w = -1.0_dp
-                      do qq = 1, 4
-                         if (s_cfg%combined_sediment_mode .and. .not. s_cfg%combined_bed_out .and. &
-                             j == 1 .and. mesh%is_boundary_bottom .and. (q == 3 .or. q == 4) .and. &
-                             (qq == 1 .or. qq == 2)) cycle
-                         if (q_cnt(qq) < 2) cycle
-                         do a = 1, q_cnt(qq)
-                            wp_d = solver%particles(q_idx(a, qq))%wx * solver%particles(q_idx(a, qq))%wy
-                            if (wp_d > max_w) then
-                               max_w = wp_d; d_q = qq; d_pos = a
-                            end if
-                         end do
+                total_c = q_cnt(1) + q_cnt(2) + q_cnt(3) + q_cnt(4)
+                if (total_c >= 2) then
+                   d_q = 1; d_pos = 1; max_w = -1.0_dp
+                   do qq = 1, 4
+                      if (s_cfg%combined_sediment_mode .and. .not. s_cfg%combined_bed_out .and. &
+                          j == 1 .and. mesh%is_boundary_bottom .and. (q == 3 .or. q == 4) .and. &
+                          (qq == 1 .or. qq == 2)) cycle
+                      if (q_cnt(qq) < 2) cycle
+                      do a = 1, q_cnt(qq)
+                         wp_d = solver%particles(q_idx(a, qq))%wx * solver%particles(q_idx(a, qq))%wy
+                         if (wp_d > max_w) then
+                            max_w = wp_d; d_q = qq; d_pos = a
+                         end if
                       end do
-                      if (max_w > 1.0e-30_dp) then
-                         a = q_idx(d_pos, d_q)
-                         solver%particles(a)%wx = solver%particles(a)%wx * sqrt(0.5_dp)
-                         solver%particles(a)%wy = solver%particles(a)%wy * sqrt(0.5_dp)
-                         call ensure_vsm_capacity(solver, solver%count + 16)
-                         solver%count = solver%count + 1
-                         solver%particles(solver%count) = vsm_particle_t( &
-                              x_new, y_new, solver%particles(a)%phi, solver%particles(a)%wx, &
-                              solver%particles(a)%wy, i, j, .true.)
-                         q_cnt(q) = 1; q_idx(1, q) = solver%count
-                         ops = ops + 1
-                      end if
+                   end do
+                   if (max_w > 1.0e-30_dp) then
+                      a = q_idx(d_pos, d_q)
+                      solver%particles(a)%wx = solver%particles(a)%wx * sqrt(0.5_dp)
+                      solver%particles(a)%wy = solver%particles(a)%wy * sqrt(0.5_dp)
+                      call ensure_vsm_capacity(solver, solver%count + 16)
+                      solver%count = solver%count + 1
+                      solver%particles(solver%count) = vsm_particle_t( &
+                           x_new, y_new, solver%particles(a)%phi, solver%particles(a)%wx, &
+                           solver%particles(a)%wy, i, j, .true.)
+                      q_cnt(q) = 1; q_idx(1, q) = solver%count
+                      ops = ops + 1
                    end if
                 end if
              end if
           end do
-
-          if (s_cfg%combined_sediment_mode .and. is_top_clear_cell .and. fields_np1%v(i, ny+1) < 0.0_dp) then
-             if (.not. allocated(col_ymax)) allocate(col_ymax(ppd))
-             if (size(col_ymax) /= ppd) then
-                deallocate(col_ymax)
-                allocate(col_ymax(ppd))
-             end if
-             col_ymax = y_face(mesh, j)
-             do q = 1, 4
-                do qi = 1, q_cnt(q)
-                   ip = q_idx(qi, q)
-                   if (.not. solver%particles(ip)%active) cycle
-                   px0 = solver%particles(ip)%x - 0.5_dp * solver%particles(ip)%wx
-                   px1 = solver%particles(ip)%x + 0.5_dp * solver%particles(ip)%wx
-                   py1 = solver%particles(ip)%y + 0.5_dp * solver%particles(ip)%wy
-                   do s_bin = 1, ppd
-                      bx0 = x_face(mesh, i) + real(s_bin - 1, dp) * wx_def
-                      bx1 = bx0 + wx_def
-                      if (min(px1, bx1) > max(px0, bx0) + 1.0e-12_dp * wx_def) then
-                         col_ymax(s_bin) = max(col_ymax(s_bin), py1)
-                      end if
-                   end do
-                end do
-             end do
-             do s_bin = 1, ppd
-                block
-                  real(dp) :: gap, h_add
-                  gap = y_face(mesh, j+1) - col_ymax(s_bin)
-                  do while (gap > 1.0e-6_dp * dy)
-                     h_add = min(wy_def, gap)
-                     x_new = x_face(mesh, i) + (real(s_bin - 1, dp) + 0.5_dp) * wx_def
-                     y_new = col_ymax(s_bin) + 0.5_dp * h_add
-                     call ensure_vsm_capacity(solver, solver%count + 16)
-                     solver%count = solver%count + 1
-                     solver%particles(solver%count) = vsm_particle_t(x_new, y_new, 0.0_dp, wx_def, h_add, i, j, .true.)
-                     col_ymax(s_bin) = col_ymax(s_bin) + h_add
-                     gap = y_face(mesh, j+1) - col_ymax(s_bin)
-                     ops = ops + 1
-                  end do
-                end block
-             end do
-          end if
        end do
     end do
-    if (allocated(col_ymax)) deallocate(col_ymax)
 
     call compact_active_particles(solver)
     deallocate(q_idx, q_cnt, cell_head, next_in_cell)
     solver%last_reseeding_ops = ops
 
     ! 2. Advection lagrangienne RK2 centrée (u^n -> u^{n+1})
-    track_bottom_out = (s_cfg%combined_sediment_mode .and. s_cfg%combined_bed_out .and. mesh%is_boundary_bottom)
-    if (track_bottom_out) then
-       allocate(p_below_pre(max(1, solver%count)))
-       p_below_pre = 0.0_dp
-       do ip = 1, solver%count
-          if (.not. solver%particles(ip)%active) cycle
-          p_below_pre(ip) = max(0.0_dp, min(0.0_dp, solver%particles(ip)%y + 0.5_dp * solver%particles(ip)%wy) - &
-                                         (solver%particles(ip)%y - 0.5_dp * solver%particles(ip)%wy))
-       end do
-    end if
     call vsm_advect_rk2(solver, mesh, cfg_use, cfg, fields_n_u, fields_n_v, fields_np1%u, fields_np1%v, dt, &
                         s_cfg%combined_sediment_mode .and. s_cfg%combined_bed_out)
     if (s_cfg%combined_sediment_mode .and. s_cfg%combined_bed_out) then
-       if (present(combined_diag)) then
-          allocate(adv_row(0:nx+1, 0:ny+1))
-          adv_row = 0.0_dp
-          if (track_bottom_out) then
-             do ip = 1, solver%count
-                if (.not. solver%particles(ip)%active) cycle
-                below_post = max(0.0_dp, min(0.0_dp, solver%particles(ip)%y + 0.5_dp * solver%particles(ip)%wy) - &
-                                         (solver%particles(ip)%y - 0.5_dp * solver%particles(ip)%wy))
-                d_below = below_post - p_below_pre(ip)
-                if (abs(d_below) > 0.0_dp) then
+       track_bottom_out = mesh%is_boundary_bottom
+       allocate(adv_row(0:nx+1, 0:ny+1))
+       adv_row = 0.0_dp
+       if (track_bottom_out) then
+          do ip = 1, solver%count
+             if (.not. solver%particles(ip)%active) cycle
+             ymin_p = solver%particles(ip)%y - 0.5_dp * solver%particles(ip)%wy
+             ymax_p = solver%particles(ip)%y + 0.5_dp * solver%particles(ip)%wy
+             if (ymin_p < 0.0_dp) then
+                d_below = min(solver%particles(ip)%wy, -ymin_p)
+                if (d_below > 0.0_dp .and. present(combined_diag)) then
                    xmin_p = solver%particles(ip)%x - 0.5_dp * solver%particles(ip)%wx
                    xmax_p = solver%particles(ip)%x + 0.5_dp * solver%particles(ip)%wx
                    i_est = int(floor((solver%particles(ip)%x - x_face(mesh, 1)) / dx)) + 1
@@ -3717,29 +3629,107 @@ contains
                       end if
                    end do
                 end if
-                if (solver%particles(ip)%y + 0.5_dp * solver%particles(ip)%wy <= 1.0e-14_dp * dy) then
+                if (ymax_p <= 1.0e-14_dp * dy) then
                    solver%particles(ip)%active = .false.
+                else
+                   solver%particles(ip)%wy = ymax_p
+                   solver%particles(ip)%y  = 0.5_dp * ymax_p
                 end if
-             end do
-          end if
-          ! Échange collectif sur tous les rangs MPI (y compris .not. is_boundary_bottom) pour éviter tout interblocage
+             end if
+          end do
+       end if
+       if (present(combined_diag)) then
           call accumulate_cell_halo(mesh, adv_row)
           if (track_bottom_out) then
              if (allocated(combined_diag%adv_out_bottom)) deallocate(combined_diag%adv_out_bottom)
              allocate(combined_diag%adv_out_bottom(0:nx+1))
              combined_diag%adv_out_bottom(0:nx+1) = adv_row(0:nx+1, 1)
           end if
-          deallocate(adv_row)
-       else if (mesh%is_boundary_bottom) then
-          do ip = 1, solver%count
-             if (solver%particles(ip)%active .and. &
-                 solver%particles(ip)%y + 0.5_dp * solver%particles(ip)%wy <= 1.0e-14_dp * dy) then
-                solver%particles(ip)%active = .false.
-             end if
-          end do
        end if
-       if (allocated(p_below_pre)) deallocate(p_below_pre)
+       deallocate(adv_row)
     end if
+
+    ! 2.5 Injection lagrangienne exacte des bandes fluides entrantes sur frontières Dirichlet + eau claire sommet COMBINED_CVI
+    do j = 1, ny
+       yc = y_center(mesh, j)
+       do i = 1, nx
+          if (active_mask(i, j) == 0) cycle
+          if (i == 1 .and. mesh%is_boundary_left .and. cfg%bc_left%phi_type == BC_DIRICHLET) then
+             u_in = 0.5_dp * (fields_n_u(1, j) + fields_np1%u(1, j))
+             if (u_in > 1.0e-14_dp) then
+                h_in = min(dx, u_in * dt)
+                n_rows = max(1, int(ceiling(h_in / wx_def)))
+                w_row = h_in / real(n_rows, dp)
+                phi_b = vsm_eval_boundary_scalar(cfg%bc_left, yc)
+                do r = 0, n_rows - 1
+                   x_new = x_face(mesh, 1) + (real(r, dp) + 0.5_dp) * w_row
+                   do s = 0, ppd - 1
+                      y_new = y_face(mesh, j) + (real(s, dp) + 0.5_dp) * wy_def
+                      call ensure_vsm_capacity(solver, solver%count + 16)
+                      solver%count = solver%count + 1
+                      solver%particles(solver%count) = vsm_particle_t(x_new, y_new, phi_b, w_row, wy_def, 1, j, .true.)
+                   end do
+                end do
+             end if
+          end if
+          if (i == nx .and. mesh%is_boundary_right .and. cfg%bc_right%phi_type == BC_DIRICHLET) then
+             u_in = -0.5_dp * (fields_n_u(nx+1, j) + fields_np1%u(nx+1, j))
+             if (u_in > 1.0e-14_dp) then
+                h_in = min(dx, u_in * dt)
+                n_rows = max(1, int(ceiling(h_in / wx_def)))
+                w_row = h_in / real(n_rows, dp)
+                phi_b = vsm_eval_boundary_scalar(cfg%bc_right, yc)
+                do r = 0, n_rows - 1
+                   x_new = x_face(mesh, nx+1) - (real(r, dp) + 0.5_dp) * w_row
+                   do s = 0, ppd - 1
+                      y_new = y_face(mesh, j) + (real(s, dp) + 0.5_dp) * wy_def
+                      call ensure_vsm_capacity(solver, solver%count + 16)
+                      solver%count = solver%count + 1
+                      solver%particles(solver%count) = vsm_particle_t(x_new, y_new, phi_b, w_row, wy_def, nx, j, .true.)
+                   end do
+                end do
+             end if
+          end if
+          if (j == 1 .and. mesh%is_boundary_bottom .and. cfg%bc_bottom%phi_type == BC_DIRICHLET) then
+             v_in = 0.5_dp * (fields_n_v(i, 1) + fields_np1%v(i, 1))
+             if (v_in > 1.0e-14_dp) then
+                h_in = min(dy, v_in * dt)
+                n_rows = max(1, int(ceiling(h_in / wy_def)))
+                h_row = h_in / real(n_rows, dp)
+                phi_b = vsm_eval_boundary_scalar(cfg%bc_bottom, x_center(mesh, i))
+                do r = 0, n_rows - 1
+                   y_new = y_face(mesh, 1) + (real(r, dp) + 0.5_dp) * h_row
+                   do s = 0, ppd - 1
+                      x_new = x_face(mesh, i) + (real(s, dp) + 0.5_dp) * wx_def
+                      call ensure_vsm_capacity(solver, solver%count + 16)
+                      solver%count = solver%count + 1
+                      solver%particles(solver%count) = vsm_particle_t(x_new, y_new, phi_b, wx_def, h_row, i, 1, .true.)
+                   end do
+                end do
+             end if
+          end if
+          if (j == ny .and. mesh%is_boundary_top .and. &
+              (cfg%bc_top%phi_type == BC_DIRICHLET .or. (s_cfg%combined_sediment_mode .and. s_cfg%clear_settling_top))) then
+             v_in = -0.5_dp * (fields_n_v(i, ny+1) + fields_np1%v(i, ny+1))
+             if (v_in > 1.0e-14_dp) then
+                h_in = min(dy, v_in * dt)
+                n_rows = max(1, int(ceiling(h_in / wy_def)))
+                h_row = h_in / real(n_rows, dp)
+                phi_b = merge(vsm_eval_boundary_scalar(cfg%bc_top, x_center(mesh, i)), 0.0_dp, &
+                              cfg%bc_top%phi_type == BC_DIRICHLET)
+                do r = 0, n_rows - 1
+                   y_new = y_face(mesh, ny+1) - (real(r, dp) + 0.5_dp) * h_row
+                   do s = 0, ppd - 1
+                      x_new = x_face(mesh, i) + (real(s, dp) + 0.5_dp) * wx_def
+                      call ensure_vsm_capacity(solver, solver%count + 16)
+                      solver%count = solver%count + 1
+                      solver%particles(solver%count) = vsm_particle_t(x_new, y_new, phi_b, wx_def, h_row, i, ny, .true.)
+                   end do
+                end do
+             end if
+          end if
+       end do
+    end do
 
     ! 3. Purge éventuelle des particules sortant aux frontières ouvertes NEUMANN avant migration/clamp
     if (s_cfg%drop_outflow_particles) then
@@ -3759,7 +3749,7 @@ contains
        end do
     end if
 
-    call vsm_migrate_mpi(solver, mesh, cfg, s_cfg%combined_sediment_mode .and. s_cfg%combined_bed_out)
+    call vsm_migrate_mpi(solver, mesh, cfg)
 
     ! 4. Réflexion locale fluide-solide sur obstacles Brinkman + confinement phase eau
     local_cross = 0
@@ -3819,17 +3809,16 @@ contains
     if (mesh%size > 1) then
        global_cross = 0
        call MPI_Allreduce(local_cross, global_cross, 1, MPI_INTEGER, MPI_MAX, mesh%comm, ierr)
-       if (global_cross > 0) call vsm_migrate_mpi(solver, mesh, cfg, s_cfg%combined_sediment_mode .and. s_cfg%combined_bed_out)
+       if (global_cross > 0) call vsm_migrate_mpi(solver, mesh, cfg)
     end if
     call confine_air_particles_to_liquid(mesh, active_mask, fields_np1, cfg%enable_two_phase, s_cfg, solver, moved_halo)
-    if (moved_halo) call vsm_migrate_mpi(solver, mesh, cfg, s_cfg%combined_sediment_mode .and. s_cfg%combined_bed_out)
+    if (moved_halo) call vsm_migrate_mpi(solver, mesh, cfg)
     call compact_active_particles(solver)
 
     ! 5. P2G conservative masquée sur cellules actives
     allocate(num_acc(0:nx+1, 0:ny+1), den_acc(0:nx+1, 0:ny+1), vol_p2g(0:nx+1, 0:ny+1), phi_star(0:nx+1, 0:ny+1))
     allocate(cons_mask(0:nx+1, 0:ny+1))
-    allow_bot_ghost = (s_cfg%combined_sediment_mode .and. s_cfg%combined_bed_out)
-    call accumulate_p2g_overlaps(mesh, solver, active_mask, allow_bot_ghost, .not. allow_bot_ghost, num_acc, den_acc)
+    call accumulate_p2g_overlaps(mesh, solver, active_mask, .false., .true., num_acc, den_acc)
 
     cons_mask = 0
     vol_p2g = dx * dy
@@ -3838,15 +3827,20 @@ contains
           if (active_mask(i, j) == 0) cycle
           is_top_clear_cell = (s_cfg%clear_settling_top .and. j == ny .and. mesh%is_boundary_top .and. &
                                cfg%bc_top%phi_type /= BC_DIRICHLET)
-          is_bot_out_cell = (s_cfg%combined_sediment_mode .and. s_cfg%combined_bed_out .and. &
-                             j == 1 .and. mesh%is_boundary_bottom)
-          is_open_dir = (i == 1  .and. mesh%is_boundary_left   .and. cfg%bc_left%phi_type   == BC_DIRICHLET) .or. &
-                        (i == nx .and. mesh%is_boundary_right  .and. cfg%bc_right%phi_type  == BC_DIRICHLET) .or. &
-                        (j == 1  .and. mesh%is_boundary_bottom .and. cfg%bc_bottom%phi_type == BC_DIRICHLET) .or. &
-                        (j == ny .and. mesh%is_boundary_top    .and. cfg%bc_top%phi_type    == BC_DIRICHLET)
-          if (is_top_clear_cell .or. is_bot_out_cell .or. is_open_dir) then
+          is_open_dir = (i == 1  .and. mesh%is_boundary_left   .and. cfg%bc_left%phi_type   == BC_DIRICHLET .and. &
+                         fields_np1%u(1, j) > 0.0_dp) .or. &
+                        (i == nx .and. mesh%is_boundary_right  .and. cfg%bc_right%phi_type  == BC_DIRICHLET .and. &
+                         fields_np1%u(nx+1, j) < 0.0_dp) .or. &
+                        (j == 1  .and. mesh%is_boundary_bottom .and. cfg%bc_bottom%phi_type == BC_DIRICHLET .and. &
+                         fields_np1%v(i, 1) > 0.0_dp) .or. &
+                        (j == ny .and. mesh%is_boundary_top    .and. cfg%bc_top%phi_type    == BC_DIRICHLET .and. &
+                         fields_np1%v(i, ny+1) < 0.0_dp)
+          if (is_open_dir) then
              cons_mask(i, j) = 0
              vol_p2g(i, j) = max(dx * dy, den_acc(i, j))
+          else if (is_top_clear_cell .and. (.not. s_cfg%combined_sediment_mode)) then
+             cons_mask(i, j) = 0
+             vol_p2g(i, j) = dx * dy
           else
              cons_mask(i, j) = 1
              vol_p2g(i, j) = dx * dy
@@ -4247,6 +4241,7 @@ contains
     real(dp) :: xmin_p, xmax_p, ymin_p, ymax_p, ox, oy, ov, cell_area, v_cell, ds_t, w_in, phi_acc
     character(len=32) :: w_model_v
     logical  :: use_combined_cvi, is_bottom_bed, is_obs_top, has_turb, use_turb_g, is_top_clear_cell, is_bot_out_cell
+    logical  :: dn_act, up_act, up_solid, up_air
 
     integer,  allocatable :: active_mask(:, :), cell_count(:, :)
     real(dp), allocatable :: S_star(:, :), cell_min_phi(:, :), gamma_eff_S(:, :)
@@ -4316,7 +4311,7 @@ contains
     allocate(s_adv%sources(0))
     s_adv%clear_settling_top = (use_combined_cvi .and. cfg%gy <= 0.0_dp)
     s_adv%combined_sediment_mode = (use_combined_cvi .and. cfg%gy <= 0.0_dp)
-    s_adv%combined_bed_out = (use_combined_cvi .and. cfg%gy <= 0.0_dp .and. sed_cfg%bed_flux_enabled)
+    s_adv%combined_bed_out = (use_combined_cvi .and. cfg%gy <= 0.0_dp)
 
     if (use_combined_cvi) then
        sign_g = merge(-1.0_dp, 1.0_dp, cfg%gy <= 0.0_dp)
@@ -4327,9 +4322,13 @@ contains
        i_min = merge(0, 1, mesh%is_boundary_left)
        i_max = merge(nx + 1, nx, mesh%is_boundary_right)
        do j = 1, ny + merge(1, 0, mesh%is_boundary_top)
-          if (j == 1 .and. mesh%is_boundary_bottom .and. .not. sed_cfg%bed_flux_enabled) cycle
           do i = i_min, i_max
-             if (active_mask(i, max(0, j - 1)) /= 0 .and. active_mask(i, min(ny + 1, j)) /= 0) then
+             dn_act = (active_mask(i, max(0, j - 1)) /= 0)
+             up_act = (active_mask(i, min(ny + 1, j)) /= 0)
+             up_solid = (sed_cfg%mask_obstacles .and. allocated(fields_np1%solid_mask) .and. &
+                         fields_np1%solid_mask(i, min(ny + 1, j)) /= 0)
+             up_air = (cfg%gy <= 0.0_dp .and. dn_act .and. (.not. up_act) .and. (.not. up_solid))
+             if ((dn_act .and. up_act) .or. up_air) then
                 fn_v_eff(i, j) = fn_v_eff(i, j) + v_sed
                 fields_np1%v(i, j) = fields_np1%v(i, j) + v_sed
              end if
@@ -4357,11 +4356,6 @@ contains
        do i = 1, nx
           do j = 1, ny
              if (active_mask(i, j) == 0) cycle
-             if ((j < ny .or. (.not. mesh%is_boundary_top)) .and. active_mask(i, j + 1) == 0) then
-                s_top = max(0.0_dp, S(i, j))
-                d_top = min(sed_cfg%w_s0 * s_top, s_top * dy / dt)
-                S(i, j) = max(0.0_dp, S(i, j) - (dt / dy) * d_top)
-             end if
              is_bottom_bed = (j == 1 .and. mesh%is_boundary_bottom)
              is_obs_top = (sed_cfg%deposit_on_obstacles .and. (.not. is_bottom_bed) .and. &
                            allocated(fields_np1%solid_mask) .and. fields_np1%solid_mask(i, j - 1) /= 0)
@@ -4479,8 +4473,7 @@ contains
     ! Mise à jour FLIP conservative et positive par recouvrement exact (COMBINED_CVI et STRANG_VERTICAL)
     if (allocated(solver%last_num_acc) .and. allocated(solver%last_den_acc) .and. allocated(solver%last_vol_p2g)) then
        call apply_conservative_overlap_flip(mesh, solver, active_mask, &
-                                            s_adv%combined_sediment_mode .and. s_adv%combined_bed_out, &
-                                            .not. (s_adv%combined_sediment_mode .and. s_adv%combined_bed_out), &
+                                            .false., .true., &
                                             .true., solver%last_num_acc, solver%last_den_acc, &
                                             solver%last_vol_p2g, S_star, S)
     end if
