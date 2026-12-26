@@ -97,10 +97,12 @@ module module_fields
      real(dp), allocatable :: mu_t(:, :)
      real(dp), allocatable :: mu_t_node(:, :)
 
-     ! --- Champs optionnels biofilm poreux Darcy-Brinkman-Stokes (Palier B1) ---
+     ! --- Champs optionnels biofilm poreux Darcy-Brinkman-Stokes (Palier B1/B2) ---
      real(dp), allocatable :: B(:, :)
      real(dp), allocatable :: eps_f(:, :)
      real(dp), allocatable :: inv_K(:, :)
+     real(dp) :: biofilm_substrate_rate = 0.0_dp
+     real(dp) :: biofilm_detached_mass  = 0.0_dp
 
      ! --- Indicateurs et Diagnostics de Validation ---
      real(dp) :: mean_nusselt = 0.0_dp       ! Nombre de Nusselt moyen mesuré à la paroi chaude
@@ -282,6 +284,8 @@ contains
     fields%curvature    = 0.0_dp
     fields%solid_mask   = 0          ! 100% domaine fluide sans obstacle
     fields%mean_nusselt = 0.0_dp
+    fields%biofilm_substrate_rate = 0.0_dp
+    fields%biofilm_detached_mass  = 0.0_dp
 
     fields%chi_T        = 0.0_dp
     fields%p_old        = 0.0_dp

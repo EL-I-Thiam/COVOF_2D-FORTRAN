@@ -2,10 +2,12 @@
 module module_interface_vof
   use module_precision, only: dp
   use module_constants
-  use module_mesh, only: mesh_2d_t, x_center, y_center, x_face, y_face, is_in_obstacle, rough_sinus_bed_y, point_obstacle_distance
+  use module_mesh, only: mesh_2d_t, x_center, y_center, x_face, y_face, is_in_obstacle, &
+                         rough_sinus_bed_y, point_obstacle_distance, nikuradse_log_coeff
   use module_fields, only: flow_fields_t
-  use module_config, only: config_t, kozeny_carman_inv_k, biofilm_les_factor
-  use module_mpi_comm, only: exchange_halos_scalar, apply_vof_bc, sync_u, sync_v, sync_cell_scalar, apply_velocity_bc
+  use module_config, only: config_t, kozeny_carman_inv_k, biofilm_les_factor, monod_consumption_coeff
+  use module_mpi_comm, only: exchange_halos_scalar, apply_vof_bc, sync_u, sync_v, &
+                             sync_cell_scalar, apply_velocity_bc, accumulate_cell_halo, global_sum, global_max
   use module_eos, only: eos_compute_chi_T, eos_compute_density
   use module_interface_reconstruction, only: interface_segment_t, cut_box_area, compute_alpha, &
                                             reconstruct_interface, evaluate_limiter
@@ -25,6 +27,7 @@ module module_interface_vof
   public :: write_vof_markers_vtk
   public :: init_biofilm_fields
   public :: update_biofilm_porous_fields
+  public :: step_biofilm_growth
 
   ! Compteur de pas pour Strang splitting alterné
   integer, save :: vof_step_count = 0
@@ -1927,27 +1930,7 @@ contains
           rho_c = max(1.0e-12_dp, fields%rho(i, j))
 
           ! Tenseur gradient des vitesses sur grille décalée MAC
-          g11 = (fields%u(i + 1, j) - fields%u(i, j)) / dx
-          g22 = (fields%v(i, j + 1) - fields%v(i, j)) / dy
-
-          g12_sum = 0.0_dp
-          g21_sum = 0.0_dp
-          do dj = 0, 1
-             do di = 0, 1
-                in_n = i + di
-                jn_n = j + dj
-                g12_sum = g12_sum + (fields%u(in_n, jn_n) - fields%u(in_n, jn_n - 1)) / dy
-                g21_sum = g21_sum + (fields%v(in_n, jn_n) - fields%v(in_n - 1, jn_n)) / dx
-             end do
-          end do
-          g12 = 0.25_dp * g12_sum
-          g21 = 0.25_dp * g21_sum
-
-          s11     = g11
-          s22     = g22
-          s12     = 0.5_dp * (g12 + g21)
-          s_ij_sq = s11 * s11 + s22 * s22 + 2.0_dp * s12 * s12
-          s_mag   = sqrt(2.0_dp * s_ij_sq)
+          call compute_cell_vel_grad(mesh, fields, i, j, dx, dy, g11, g22, g12, g21, s_ij_sq, s_mag)
 
           nu_t = 0.0_dp
           if (trim(cfg%turbulence%model) == "PARABOLIC_ROUSE") then
@@ -2185,5 +2168,285 @@ contains
     end subroutine sync_biofilm_neumann
 
   end subroutine update_biofilm_porous_fields
+
+  subroutine compute_cell_vel_grad(mesh, fields, i, j, dx, dy, g11, g22, g12, g21, s_ij_sq, s_mag)
+    type(mesh_2d_t),     intent(in)  :: mesh
+    type(flow_fields_t), intent(in)  :: fields
+    integer,             intent(in)  :: i, j
+    real(dp),            intent(in)  :: dx, dy
+    real(dp),            intent(out) :: g11, g22, g12, g21, s_ij_sq, s_mag
+    integer  :: di, dj, in_n, jn_n
+    real(dp) :: g12_sum, g21_sum, s12
+
+    g11 = (fields%u(i + 1, j) - fields%u(i, j)) / dx
+    g22 = (fields%v(i, j + 1) - fields%v(i, j)) / dy
+    g12_sum = 0.0_dp
+    g21_sum = 0.0_dp
+    do dj = 0, 1
+       do di = 0, 1
+          in_n = i + di
+          jn_n = j + dj
+          g12_sum = g12_sum + (fields%u(in_n, jn_n) - fields%u(in_n, jn_n - 1)) / dy
+          g21_sum = g21_sum + (fields%v(in_n, jn_n) - fields%v(in_n - 1, jn_n)) / dx
+       end do
+    end do
+    g12     = 0.25_dp * g12_sum
+    g21     = 0.25_dp * g21_sum
+    s12     = 0.5_dp * (g12 + g21)
+    s_ij_sq = g11 * g11 + g22 * g22 + 2.0_dp * s12 * s12
+    s_mag   = sqrt(2.0_dp * s_ij_sq)
+  end subroutine compute_cell_vel_grad
+
+  ! [Procédure/Module] subroutine step_biofilm_growth (Palier B2 : Monod, croissance/erosion, FCT 1/8)
+  subroutine step_biofilm_growth(fields, mesh, cfg, dt_bio, bio_changed)
+    type(flow_fields_t), intent(inout) :: fields
+    type(mesh_2d_t),     intent(in)    :: mesh
+    type(config_t),      intent(in)    :: cfg
+    real(dp),            intent(in)    :: dt_bio
+    logical,             intent(out)   :: bio_changed
+
+    integer  :: i, j, nx, ny, di, dj, ni, nj, pass_id, n_passes, n_elig
+    real(dp) :: dx, dy, dvol, loc_sub_rate, phi_pos, lam
+    real(dp) :: b_max, b_surf_thresh, c_log, loc_det_mass, b_old, uc, du, mu_tot, tau_w
+    real(dp) :: g11, g22, g12, g21, s_ij_sq, s_mag, g_monod, denom, shear_inh, g_net, r_det
+    real(dp) :: exponent, b_new, dm, loc_excess, glob_excess, ex, cap_sum, cap, move_amt, share
+    logical  :: use_log_bottom, has_att, is_surface, has_anchor
+    real(dp), allocatable :: B_work(:, :), delta_recv(:, :)
+
+    bio_changed = .false.
+    if ((.not. cfg%biofilm%enabled) .or. (.not. allocated(fields%B))) return
+    if ((.not. cfg%biofilm%reaction_enabled) .and. (.not. cfg%biofilm%growth_enabled)) return
+
+    nx = mesh%nx_local
+    ny = mesh%ny_local
+    dx = mesh%dx
+    dy = mesh%dy
+    dvol = dx * dy
+
+    if (cfg%biofilm%reaction_enabled .and. allocated(fields%phi)) then
+       loc_sub_rate = 0.0_dp
+       do j = 1, ny
+          do i = 1, nx
+             if (allocated(fields%solid_mask)) then
+                if (fields%solid_mask(i, j) /= 0) cycle
+             end if
+             if (cfg%enable_two_phase .and. fields%C(i, j) < 0.5_dp) cycle
+             phi_pos = max(0.0_dp, fields%phi(i, j))
+             lam = monod_consumption_coeff(phi_pos, fields%B(i, j), cfg%biofilm)
+             loc_sub_rate = loc_sub_rate + lam * phi_pos * dvol
+          end do
+       end do
+       fields%biofilm_substrate_rate = global_sum(mesh, loc_sub_rate)
+    else
+       fields%biofilm_substrate_rate = 0.0_dp
+    end if
+
+    if ((.not. cfg%biofilm%growth_enabled) .or. dt_bio <= 0.0_dp) then
+       fields%biofilm_detached_mass = 0.0_dp
+       return
+    end if
+
+    call sync_u(mesh, fields%u)
+    call sync_v(mesh, fields%v)
+    call apply_velocity_bc(fields, mesh, cfg, .false.)
+    call sync_cell_scalar(mesh, fields%B)
+    if (allocated(fields%phi)) call sync_cell_scalar(mesh, fields%phi)
+    if (allocated(fields%S))   call sync_cell_scalar(mesh, fields%S)
+
+    b_max = max(1.0e-12_dp, cfg%biofilm%rho_bio * max(0.0_dp, 1.0_dp - cfg%biofilm%eps_min))
+    b_surf_thresh = 0.05_dp * b_max
+    use_log_bottom = (cfg%turbulence%enabled .and. trim(cfg%turbulence%wall_stress_model) == "LOG_LAW" .and. &
+                      cfg%turbulence%roughness_ks > 0.0_dp)
+    c_log = merge(nikuradse_log_coeff(dy, cfg%turbulence%roughness_ks), 0.0_dp, use_log_bottom)
+
+    allocate(B_work(0:nx+1, 0:ny+1), delta_recv(0:nx+1, 0:ny+1))
+    B_work = fields%B
+    loc_det_mass = 0.0_dp
+
+    do j = 1, ny
+       do i = 1, nx
+          if (allocated(fields%solid_mask)) then
+             if (fields%solid_mask(i, j) /= 0) then
+                B_work(i, j) = 0.0_dp
+                cycle
+             end if
+          end if
+          if (cfg%enable_two_phase .and. fields%C(i, j) < 0.5_dp) then
+             B_work(i, j) = 0.0_dp
+             cycle
+          end if
+
+          b_old = max(0.0_dp, fields%B(i, j))
+          has_att = .false.
+          if (cfg%biofilm%k_att > 0.0_dp .and. allocated(fields%S)) then
+             if (fields%S(i, j) > 1.0e-15_dp) has_att = .true.
+          end if
+          if (b_old <= 1.0e-15_dp .and. (.not. has_att)) cycle
+
+          call compute_cell_vel_grad(mesh, fields, i, j, dx, dy, g11, g22, g12, g21, s_ij_sq, s_mag)
+          mu_tot = max(1.0e-12_dp, fields%mu(i, j))
+          tau_w = mu_tot * s_mag
+          if (use_log_bottom .and. j == 1 .and. mesh%is_boundary_bottom .and. cfg%bc_bottom%btype == BC_DIRICHLET) then
+             uc = 0.5_dp * (fields%u(i, 1) + fields%u(i + 1, 1))
+             du = abs(uc - cfg%bc_bottom%u)
+             tau_w = max(tau_w, fields%rho(i, j) * c_log * du * du)
+          end if
+
+          g_monod = max(0.0_dp, cfg%biofilm%mu_max)
+          if (allocated(fields%phi) .and. cfg%biofilm%reaction_enabled) then
+             phi_pos = max(0.0_dp, fields%phi(i, j))
+             denom = cfg%biofilm%Ks + phi_pos
+             g_monod = merge(g_monod * phi_pos / denom, 0.0_dp, denom > 1.0e-30_dp)
+          end if
+          shear_inh = merge(1.0_dp / (1.0_dp + tau_w / cfg%biofilm%tau_in), 1.0_dp, cfg%biofilm%tau_in > 0.0_dp)
+          g_net = (g_monod - max(0.0_dp, cfg%biofilm%kd)) * shear_inh
+
+          r_det = 0.0_dp
+          if (cfg%biofilm%k_det > 0.0_dp .and. cfg%biofilm%tau_ce_bio > 0.0_dp .and. &
+              tau_w > cfg%biofilm%tau_ce_bio .and. b_old > 1.0e-15_dp) then
+             is_surface = .false.
+             outer_surf: do dj = -1, 1
+                do di = -1, 1
+                   if (di == 0 .and. dj == 0) cycle
+                   if (is_fluid_cell_bio(i + di, j + dj)) then
+                      if (fields%B(i + di, j + dj) < b_surf_thresh) then
+                         is_surface = .true.
+                         exit outer_surf
+                      end if
+                   end if
+                end do
+             end do outer_surf
+             if (is_surface) r_det = cfg%biofilm%k_det * (tau_w / cfg%biofilm%tau_ce_bio - 1.0_dp)
+          end if
+
+          exponent = max(-50.0_dp, min(50.0_dp, (g_net - r_det) * dt_bio))
+          b_new = b_old * exp(exponent)
+          if (has_att) then
+             has_anchor = (j == 1 .and. mesh%is_boundary_bottom)
+             if (.not. has_anchor) then
+                outer_att: do dj = -1, 1
+                   do di = -1, 1
+                      ni = i + di; nj = j + dj
+                      if (ni < 0 .or. ni > nx + 1 .or. nj < 0 .or. nj > ny + 1) cycle
+                      if (allocated(fields%solid_mask)) then
+                         if (fields%solid_mask(ni, nj) /= 0) then
+                            has_anchor = .true.; exit outer_att
+                         end if
+                      end if
+                      if (fields%B(ni, nj) > 1.0e-9_dp) then
+                         has_anchor = .true.; exit outer_att
+                      end if
+                   end do
+                end do outer_att
+             end if
+             if (has_anchor) b_new = b_new + dt_bio * cfg%biofilm%k_att * max(0.0_dp, fields%S(i, j))
+          end if
+          B_work(i, j) = max(0.0_dp, b_new)
+
+          if (r_det > 0.0_dp) then
+             dm = b_old * (1.0_dp - exp(-min(50.0_dp, r_det * dt_bio)))
+             loc_det_mass = loc_det_mass + dm * dvol
+             if (cfg%biofilm%couple_detachment_to_sediment .and. cfg%sediment%enabled .and. allocated(fields%S)) then
+                fields%S(i, j) = max(0.0_dp, fields%S(i, j) + dm / max(1.0_dp, cfg%biofilm%rho_bio))
+             end if
+          end if
+       end do
+    end do
+
+    ! Redistribution conservative FCT / Jacobi 1/8 pour garantir B <= B_max
+    n_passes = max(1, cfg%biofilm%fct_max_passes)
+    do pass_id = 1, n_passes
+       loc_excess = 0.0_dp
+       do j = 1, ny
+          do i = 1, nx
+             loc_excess = max(loc_excess, B_work(i, j) - b_max)
+          end do
+       end do
+       glob_excess = global_max(mesh, loc_excess)
+       if (glob_excess <= 1.0e-13_dp * b_max) exit
+
+       call sync_cell_scalar(mesh, B_work)
+       delta_recv = 0.0_dp
+
+       do j = 1, ny
+          do i = 1, nx
+             ex = B_work(i, j) - b_max
+             if (ex <= 1.0e-15_dp * b_max) cycle
+
+             n_elig = 0
+             cap_sum = 0.0_dp
+             do dj = -1, 1
+                do di = -1, 1
+                   if (di == 0 .and. dj == 0) cycle
+                   ni = i + di; nj = j + dj
+                   if (.not. is_fluid_cell_bio(ni, nj)) cycle
+                   n_elig = n_elig + 1
+                   cap_sum = cap_sum + max(0.0_dp, b_max - B_work(ni, nj))
+                end do
+             end do
+
+             if (cap_sum > 1.0e-30_dp) then
+                move_amt = min(ex, cap_sum)
+                delta_recv(i, j) = delta_recv(i, j) - move_amt
+                do dj = -1, 1
+                   do di = -1, 1
+                      if (di == 0 .and. dj == 0) cycle
+                      ni = i + di; nj = j + dj
+                      if (.not. is_fluid_cell_bio(ni, nj)) cycle
+                      cap = max(0.0_dp, b_max - B_work(ni, nj))
+                      if (cap > 0.0_dp) delta_recv(ni, nj) = delta_recv(ni, nj) + move_amt * (cap / cap_sum)
+                   end do
+                end do
+             else if (n_elig > 0) then
+                move_amt = ex * (real(n_elig, dp) / real(n_elig + 1, dp))
+                delta_recv(i, j) = delta_recv(i, j) - move_amt
+                share = move_amt / real(n_elig, dp)
+                do dj = -1, 1
+                   do di = -1, 1
+                      if (di == 0 .and. dj == 0) cycle
+                      ni = i + di; nj = j + dj
+                      if (.not. is_fluid_cell_bio(ni, nj)) cycle
+                      delta_recv(ni, nj) = delta_recv(ni, nj) + share
+                   end do
+                end do
+             end if
+          end do
+       end do
+
+       call accumulate_cell_halo(mesh, delta_recv)
+       do j = 1, ny
+          do i = 1, nx
+             B_work(i, j) = max(0.0_dp, B_work(i, j) + delta_recv(i, j))
+          end do
+       end do
+    end do
+
+    fields%B = B_work
+    deallocate(B_work, delta_recv)
+    call update_biofilm_porous_fields(fields, mesh, cfg)
+    fields%biofilm_detached_mass = global_sum(mesh, loc_det_mass)
+    if (cfg%biofilm%couple_detachment_to_sediment .and. cfg%sediment%enabled .and. allocated(fields%S)) then
+       call sync_cell_scalar(mesh, fields%S)
+    end if
+    bio_changed = .true.
+
+  contains
+
+    pure logical function is_fluid_cell_bio(ii, jj)
+      integer, intent(in) :: ii, jj
+      is_fluid_cell_bio = .false.
+      if (ii < 0 .or. ii > nx + 1 .or. jj < 0 .or. jj > ny + 1) return
+      if (ii == 0 .and. mesh%is_boundary_left) return
+      if (ii == nx + 1 .and. mesh%is_boundary_right) return
+      if (jj == 0 .and. mesh%is_boundary_bottom) return
+      if (jj == ny + 1 .and. mesh%is_boundary_top) return
+      if (allocated(fields%solid_mask)) then
+         if (fields%solid_mask(ii, jj) /= 0) return
+      end if
+      if (cfg%enable_two_phase .and. fields%C(ii, jj) < 0.5_dp) return
+      is_fluid_cell_bio = .true.
+    end function is_fluid_cell_bio
+
+  end subroutine step_biofilm_growth
 
 end module module_interface_vof

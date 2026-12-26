@@ -8,7 +8,7 @@ module module_config
   private
 
   public :: bc_t, obstacle_t, scalar_source_t, scalar_transport_config_t, sediment_config_t, turbulence_config_t
-  public :: biofilm_config_t, kozeny_carman_inv_k, biofilm_les_factor, biofilm_diffusivity_factor
+  public :: biofilm_config_t, kozeny_carman_inv_k, biofilm_les_factor, biofilm_diffusivity_factor, monod_consumption_coeff
   public :: vsm_config_t, scalar_rotation_config_t, config_t, load_config_from_json
 
   type :: bc_t
@@ -156,6 +156,22 @@ module module_config
      real(dp)          :: ic_radius           = 0.1_dp
      real(dp)          :: ic_smooth_delta     = 0.02_dp
      real(dp)          :: ic_layer_thickness  = 0.04_dp
+     ! Extensions Palier B2 : cinétique réactive de Monod, croissance biologique & FCT 1/8
+     logical           :: reaction_enabled    = .false.
+     logical           :: growth_enabled      = .false.
+     character(len=32) :: kinetics_model      = "MONOD"
+     real(dp)          :: mu_max              = 1.5e-4_dp
+     real(dp)          :: yield_Y             = 0.45_dp
+     real(dp)          :: Ks                  = 0.05_dp
+     real(dp)          :: kd                  = 1.0e-5_dp
+     real(dp)          :: tau_in              = 0.0_dp
+     real(dp)          :: k_det               = 0.0_dp
+     real(dp)          :: tau_ce_bio          = 0.5_dp
+     real(dp)          :: k_att               = 0.0_dp
+     logical           :: couple_detachment_to_sediment = .false.
+     real(dp)          :: time_accel          = 1.0_dp
+     integer           :: update_interval     = 1
+     integer           :: fct_max_passes      = 256
   end type biofilm_config_t
 
   type :: vsm_config_t
@@ -1256,6 +1272,23 @@ contains
      call json_get_real(buf,   "biofilm.ic_radius",           cfg%biofilm%ic_radius,           0.1_dp)
      call json_get_real(buf,   "biofilm.ic_smooth_delta",     cfg%biofilm%ic_smooth_delta,     0.02_dp)
      call json_get_real(buf,   "biofilm.ic_layer_thickness",  cfg%biofilm%ic_layer_thickness,  0.04_dp)
+     call json_get_bool(buf,   "biofilm.reaction_enabled",    cfg%biofilm%reaction_enabled,    .false.)
+     call json_get_bool(buf,   "biofilm.growth_enabled",      cfg%biofilm%growth_enabled,      .false.)
+     call json_get_string(buf, "biofilm.kinetics_model",      cfg%biofilm%kinetics_model,      "MONOD")
+     call json_get_real(buf,   "biofilm.mu_max",              cfg%biofilm%mu_max,              1.5e-4_dp)
+     call json_get_real(buf,   "biofilm.yield_Y",             cfg%biofilm%yield_Y,             0.45_dp)
+     call json_get_real(buf,   "biofilm.Ks",                  cfg%biofilm%Ks,                  0.05_dp)
+     call json_get_real(buf,   "biofilm.kd",                  cfg%biofilm%kd,                  1.0e-5_dp)
+     call json_get_real(buf,   "biofilm.tau_in",              cfg%biofilm%tau_in,              0.0_dp)
+     call json_get_real(buf,   "biofilm.k_det",               cfg%biofilm%k_det,               0.0_dp)
+     call json_get_real(buf,   "biofilm.tau_ce_bio",          cfg%biofilm%tau_ce_bio,          0.5_dp)
+     call json_get_real(buf,   "biofilm.k_att",               cfg%biofilm%k_att,               0.0_dp)
+     call json_get_bool(buf,   "biofilm.couple_detachment_to_sediment", cfg%biofilm%couple_detachment_to_sediment, .false.)
+     call json_get_real(buf,   "biofilm.time_accel",          cfg%biofilm%time_accel,          1.0_dp)
+     call json_get_int(buf,    "biofilm.update_interval",     cfg%biofilm%update_interval,     1)
+     call json_get_int(buf,    "biofilm.fct_max_passes",      cfg%biofilm%fct_max_passes,      256)
+     cfg%biofilm%update_interval = max(1, cfg%biofilm%update_interval)
+     cfg%biofilm%fct_max_passes  = max(1, cfg%biofilm%fct_max_passes)
    end subroutine load_config_from_json
 
    pure real(dp) function kozeny_carman_inv_k(b_val, eps_f, cfg)
@@ -1315,5 +1348,23 @@ contains
      e_eff = min(1.0_dp, max(cfg%eps_min, eps_f))
      biofilm_diffusivity_factor = e_eff ** (4.0_dp / 3.0_dp)
    end function biofilm_diffusivity_factor
+
+   pure real(dp) function monod_consumption_coeff(phi_val, b_val, cfg)
+     real(dp),               intent(in) :: phi_val, b_val
+     type(biofilm_config_t), intent(in) :: cfg
+     real(dp) :: mu_b, denom
+
+     if ((.not. cfg%enabled) .or. (.not. cfg%reaction_enabled) .or. b_val <= 1.0e-15_dp) then
+        monod_consumption_coeff = 0.0_dp
+        return
+     end if
+     mu_b = max(0.0_dp, cfg%mu_max) * b_val / max(1.0e-12_dp, cfg%yield_Y)
+     if (trim(cfg%kinetics_model) == "FIRST_ORDER") then
+        monod_consumption_coeff = mu_b / max(1.0e-12_dp, cfg%Ks)
+        return
+     end if
+     denom = cfg%Ks + max(0.0_dp, phi_val)
+     monod_consumption_coeff = merge(mu_b / denom, 0.0_dp, denom > 1.0e-30_dp)
+   end function monod_consumption_coeff
 
 end module module_config

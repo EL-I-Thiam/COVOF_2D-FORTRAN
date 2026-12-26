@@ -20,7 +20,7 @@ module module_scalar_vsm
   use module_mesh,      only: mesh_2d_t, x_face, y_face, x_center, y_center, nikuradse_log_coeff
   use module_config,    only: config_t, vsm_config_t, bc_t, scalar_transport_config_t, &
                               sediment_config_t, turbulence_config_t, &
-                              biofilm_config_t, biofilm_diffusivity_factor
+                              biofilm_config_t, biofilm_diffusivity_factor, monod_consumption_coeff
   use module_fields,    only: flow_fields_t
   use module_mpi_comm,  only: exchange_halos_scalar, accumulate_cell_halo, &
                               global_max, global_sum, global_dot_product, global_norm2
@@ -2937,7 +2937,7 @@ contains
     gf = merge(2.0_dp * g1 * g2 / den, 0.0_dp, den > 1.0e-30_dp)
   end function face_harmonic_gamma
 
-  subroutine vsm_solve_diffusion_coupled(mesh, cfg, s_cfg, active_mask, t_mid, dt, theta, phi, gamma_field)
+  subroutine vsm_solve_diffusion_coupled(mesh, cfg, s_cfg, active_mask, t_mid, dt, theta, phi, gamma_field, bio_cfg, B_field)
     type(mesh_2d_t),                 intent(in)    :: mesh
     type(config_t),                  intent(in)    :: cfg
     type(scalar_transport_config_t), intent(in)    :: s_cfg
@@ -2945,11 +2945,13 @@ contains
     real(dp),                        intent(in)    :: t_mid, dt, theta
     real(dp),                        intent(inout) :: phi(0:mesh%nx_local+1, 0:mesh%ny_local+1)
     real(dp), optional,              intent(in)    :: gamma_field(0:mesh%nx_local+1, 0:mesh%ny_local+1)
+    type(biofilm_config_t), optional,intent(in)    :: bio_cfg
+    real(dp), optional,              intent(in)    :: B_field(0:mesh%nx_local+1, 0:mesh%ny_local+1)
 
     integer  :: nx, ny, i, j
     real(dp) :: dx, dy, dvol, gamma, d_x_const, d_y_const, imp, exp_w, phi_c, a_c, b_rhs, xc, yc, pb
     real(dp) :: d_x_e, d_x_w, d_y_n, d_y_s, d_xb, d_yb, g_c
-    logical  :: var_g
+    logical  :: var_g, bio_react
     real(dp), allocatable :: a_p(:, :), a_w(:, :), a_e(:, :), a_s(:, :), a_n(:, :), rhs(:, :), sol(:, :)
 
     call vsm_apply_scalar_bc_cfg(mesh, cfg, phi)
@@ -2968,6 +2970,10 @@ contains
     var_g = present(gamma_field)
     imp = max(0.0_dp, min(1.0_dp, theta))
     exp_w = 1.0_dp - imp
+    bio_react = .false.
+    if (present(bio_cfg) .and. present(B_field)) then
+       bio_react = (bio_cfg%enabled .and. bio_cfg%reaction_enabled)
+    end if
 
     allocate(a_p(nx, ny), a_w(nx, ny), a_e(nx, ny), a_s(nx, ny), a_n(nx, ny), rhs(nx, ny), sol(nx, ny))
     a_w = 0.0_dp; a_e = 0.0_dp; a_s = 0.0_dp; a_n = 0.0_dp
@@ -2986,6 +2992,9 @@ contains
           phi_c = phi(i, j)
           sol(i, j) = phi_c
           a_c = dvol / dt
+          if (bio_react) then
+             a_c = a_c + dvol * monod_consumption_coeff(phi_c, B_field(i, j), bio_cfg)
+          end if
           b_rhs = (dvol / dt) * phi_c + dvol * vsm_eval_volumetric_sources(s_cfg, xc, yc, t_mid)
           if (var_g) then
              g_c   = gamma_field(i, j)
@@ -3071,7 +3080,7 @@ contains
     deallocate(a_p, a_w, a_e, a_s, a_n, rhs, sol)
   end subroutine vsm_solve_diffusion_coupled
 
-  subroutine vsm_solve_eulerian_ade_coupled(mesh, cfg, s_cfg, fields, active_mask, t_mid, dt, scheme, phi, gamma_field)
+  subroutine vsm_solve_eulerian_ade_coupled(mesh, cfg, s_cfg, fields, active_mask, t_mid, dt, scheme, phi, gamma_field, bio_cfg, B_field)
     type(mesh_2d_t),                 intent(in)    :: mesh
     type(config_t),                  intent(in)    :: cfg
     type(scalar_transport_config_t), intent(in)    :: s_cfg
@@ -3081,12 +3090,14 @@ contains
     character(len=*),                intent(in)    :: scheme
     real(dp),                        intent(inout) :: phi(0:mesh%nx_local+1, 0:mesh%ny_local+1)
     real(dp), optional,              intent(in)    :: gamma_field(0:mesh%nx_local+1, 0:mesh%ny_local+1)
+    type(biofilm_config_t), optional,intent(in)    :: bio_cfg
+    real(dp), optional,              intent(in)    :: B_field(0:mesh%nx_local+1, 0:mesh%ny_local+1)
 
     integer  :: nx, ny, i, j, n_sub, sub
     real(dp) :: dx, dy, dvol, gamma, d_x_const, d_y_const, loc_cfl, glob_cfl, dt_sub
     real(dp) :: f_e, f_w, f_n, f_s, a_c, xc, yc
     real(dp) :: d_x_e, d_x_w, d_y_n, d_y_s, d_xb, d_yb, g_c
-    logical  :: var_g
+    logical  :: var_g, bio_react
     real(dp), allocatable :: k1(:, :), k2(:, :), phi_tmp(:, :)
     real(dp), allocatable :: a_p(:, :), a_w(:, :), a_e(:, :), a_s(:, :), a_n(:, :), rhs(:, :), sol(:, :)
 
@@ -3136,7 +3147,7 @@ contains
        end do
        deallocate(k1, k2, phi_tmp)
 
-       call vsm_solve_diffusion_coupled(mesh, cfg, s_cfg, active_mask, t_mid, dt, 0.5_dp, phi, gamma_field)
+       call vsm_solve_diffusion_coupled(mesh, cfg, s_cfg, active_mask, t_mid, dt, 0.5_dp, phi, gamma_field, bio_cfg, B_field)
        return
     end if
 
@@ -3146,6 +3157,10 @@ contains
     d_x_const = gamma * dy / dx
     d_y_const = gamma * dx / dy
     var_g = present(gamma_field)
+    bio_react = .false.
+    if (present(bio_cfg) .and. present(B_field)) then
+       bio_react = (bio_cfg%enabled .and. bio_cfg%reaction_enabled)
+    end if
 
     allocate(a_p(nx, ny), a_w(nx, ny), a_e(nx, ny), a_s(nx, ny), a_n(nx, ny), rhs(nx, ny), sol(nx, ny))
     a_w = 0.0_dp; a_e = 0.0_dp; a_s = 0.0_dp; a_n = 0.0_dp
@@ -3163,6 +3178,9 @@ contains
           sol(i, j) = phi(i, j)
           a_c = dvol / dt
           rhs(i, j) = a_c * phi(i, j) + dvol * vsm_eval_volumetric_sources(s_cfg, xc, yc, t_mid)
+          if (bio_react) then
+             a_c = a_c + dvol * monod_consumption_coeff(phi(i, j), B_field(i, j), bio_cfg)
+          end if
           if (var_g) then
              g_c   = gamma_field(i, j)
              d_x_e = face_harmonic_gamma(gamma, .true., g_c, gamma_field(i + 1, j)) * dy / dx
@@ -3399,7 +3417,7 @@ contains
     solver%count = idx
   end subroutine vsm_init_particles_coupled
 
-  subroutine vsm_step_coupled(solver, mesh, vsm_cfg, s_cfg, cfg, fields_n_u, fields_n_v, fields_np1, t_n, dt, phi, turb_cfg, combined_diag)
+  subroutine vsm_step_coupled(solver, mesh, vsm_cfg, s_cfg, cfg, fields_n_u, fields_n_v, fields_np1, t_n, dt, phi, turb_cfg, combined_diag, allow_bio_reaction)
     type(scalar_vsm_solver_t),       intent(inout) :: solver
     type(mesh_2d_t),                 intent(in)    :: mesh
     type(vsm_config_t),              intent(in)    :: vsm_cfg
@@ -3412,6 +3430,7 @@ contains
     real(dp),                        intent(inout) :: phi(0:mesh%nx_local+1, 0:mesh%ny_local+1)
     type(turbulence_config_t), optional, intent(in)    :: turb_cfg
     type(combined_p2g_diag_t), optional, intent(inout) :: combined_diag
+    logical,                   optional, intent(in)    :: allow_bio_reaction
 
     type(vsm_config_t) :: cfg_use
     integer  :: nx, ny, ppd, max_q, i, j, ci, cj, ip, q, a, b, best_a, best_b, di, dj, s_bin, i_est, qi
@@ -3422,7 +3441,7 @@ contains
     real(dp) :: xmin_p, xmax_p, ymin_p, ymax_p, cell_area, d_below, u_in, v_in, h_in, w_row, h_row, phi_b
     logical  :: computed_bounds, any_act, pure_air, in_solid, found_fluid, track_bottom_out, moved_halo
     real(dp) :: sc_t_loc
-    logical  :: is_top_clear_cell, use_turb_g, use_bio_g, is_open_dir
+    logical  :: is_top_clear_cell, use_turb_g, use_bio_g, is_open_dir, bio_react_allow
     integer(8) :: ops
 
     integer,  allocatable :: active_mask(:, :), cons_mask(:, :), cell_head(:, :), next_in_cell(:), q_idx(:, :), q_cnt(:)
@@ -3443,16 +3462,25 @@ contains
        end if
     end if
     use_bio_g = (cfg%biofilm%enabled .and. allocated(fields_np1%B) .and. allocated(fields_np1%eps_f))
+    bio_react_allow = .true.
+    if (present(allow_bio_reaction)) bio_react_allow = allow_bio_reaction
     if (use_turb_g .or. use_bio_g) then
        allocate(gamma_eff(0:nx+1, 0:ny+1))
        call vsm_build_effective_diffusivity(mesh, s_cfg%diffusivity, sc_t_loc, fields_np1, gamma_eff, use_turb_g, cfg%biofilm)
     end if
 
     if (trim(s_cfg%scheme) == "EULERIAN_TVD" .or. trim(s_cfg%scheme) == "EULERIAN_UPWIND") then
-       if (use_turb_g .or. use_bio_g) then
+       if ((use_turb_g .or. use_bio_g) .and. bio_react_allow .and. allocated(fields_np1%B)) then
+          call vsm_solve_eulerian_ade_coupled(mesh, cfg, s_cfg, fields_np1, active_mask, &
+                                              t_n + 0.5_dp * dt, dt, s_cfg%scheme, phi, gamma_eff, cfg%biofilm, fields_np1%B)
+          deallocate(gamma_eff)
+       else if (use_turb_g .or. use_bio_g) then
           call vsm_solve_eulerian_ade_coupled(mesh, cfg, s_cfg, fields_np1, active_mask, &
                                               t_n + 0.5_dp * dt, dt, s_cfg%scheme, phi, gamma_eff)
           deallocate(gamma_eff)
+       else if (bio_react_allow .and. allocated(fields_np1%B)) then
+          call vsm_solve_eulerian_ade_coupled(mesh, cfg, s_cfg, fields_np1, active_mask, &
+                                              t_n + 0.5_dp * dt, dt, s_cfg%scheme, phi, bio_cfg=cfg%biofilm, B_field=fields_np1%B)
        else
           call vsm_solve_eulerian_ade_coupled(mesh, cfg, s_cfg, fields_np1, active_mask, &
                                               t_n + 0.5_dp * dt, dt, s_cfg%scheme, phi)
@@ -3910,14 +3938,21 @@ contains
           combined_diag%num_acc = num_acc
           combined_diag%den_acc = den_acc
        end if
-       if (use_turb_g .and. allocated(gamma_eff)) deallocate(gamma_eff)
+       if ((use_turb_g .or. use_bio_g) .and. allocated(gamma_eff)) deallocate(gamma_eff)
        deallocate(active_mask, cons_mask, num_acc, den_acc, vol_p2g, phi_star)
        return
     end if
     theta_val = merge(1.0_dp, 0.5_dp, trim(cfg_use%diffusion_time) == "IMPLICIT_EULER")
-    if (use_turb_g) then
+    if ((use_turb_g .or. use_bio_g) .and. bio_react_allow .and. allocated(fields_np1%B)) then
+       call vsm_solve_diffusion_coupled(mesh, cfg, s_cfg, active_mask, t_n + 0.5_dp * dt, dt, theta_val, phi, &
+                                        gamma_eff, cfg%biofilm, fields_np1%B)
+       deallocate(gamma_eff)
+    else if (use_turb_g .or. use_bio_g) then
        call vsm_solve_diffusion_coupled(mesh, cfg, s_cfg, active_mask, t_n + 0.5_dp * dt, dt, theta_val, phi, gamma_eff)
        deallocate(gamma_eff)
+    else if (bio_react_allow .and. allocated(fields_np1%B)) then
+       call vsm_solve_diffusion_coupled(mesh, cfg, s_cfg, active_mask, t_n + 0.5_dp * dt, dt, theta_val, phi, &
+                                        bio_cfg=cfg%biofilm, B_field=fields_np1%B)
     else
        call vsm_solve_diffusion_coupled(mesh, cfg, s_cfg, active_mask, t_n + 0.5_dp * dt, dt, theta_val, phi)
     end if
@@ -4382,11 +4417,12 @@ contains
        call exchange_halos_scalar(fn_v_eff, mesh)
        call exchange_halos_scalar(fields_np1%v, mesh)
        call vsm_step_coupled(solver, mesh, vsm_cfg, s_adv, cfg_s, fields_n_u, fn_v_eff, fields_np1, t_n, dt, S, &
-                             combined_diag=comb_diag)
+                             combined_diag=comb_diag, allow_bio_reaction=.false.)
        fields_np1%v = fnp1_v_save
        deallocate(fn_v_eff, fnp1_v_save)
     else
-       call vsm_step_coupled(solver, mesh, vsm_cfg, s_adv, cfg_s, fields_n_u, fields_n_v, fields_np1, t_n, dt, S)
+       call vsm_step_coupled(solver, mesh, vsm_cfg, s_adv, cfg_s, fields_n_u, fields_n_v, fields_np1, t_n, dt, S, &
+                             allow_bio_reaction=.false.)
     end if
 
     allocate(S_star(0:nx+1, 0:ny+1))

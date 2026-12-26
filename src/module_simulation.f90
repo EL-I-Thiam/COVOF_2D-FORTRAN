@@ -740,7 +740,9 @@ contains
     ! Déclaration de variable locale / paramètre de calcul
     real(dp) :: local_max_u, local_max_div, local_du_max, speed, du, div_val
     ! Déclaration de variable locale / paramètre de calcul
-    integer  :: step, total_iters, uzawa_max, m, iters, i, j
+    integer  :: step, total_iters, uzawa_max, m, iters, i, j, bio_accum_steps
+    real(dp) :: bio_accum_dt, dt_bio
+    logical  :: bio_changed
     ! Déclaration de variable locale / paramètre de calcul
     real(dp), allocatable :: state_vector(:), rhs(:), u_prev(:, :)
 
@@ -773,6 +775,8 @@ contains
     t = 0.0_dp
     ! Affectation et calcul numérique
     step = 0
+    bio_accum_steps = 0
+    bio_accum_dt = 0.0_dp
 
     ! Allocation dynamique de tableau contigu en mémoire
     allocate(state_vector(this%ns_solver%n_owned_total))
@@ -994,6 +998,28 @@ contains
               (trim(this%config%sediment%buoyancy_mode) == "FULL_DENSITY" .or. &
                trim(this%config%sediment%viscosity_model) == "KRIEGER_DOUGHERTY")) then
              call update_physical_properties(this%fields, this%mesh, this%config)
+          end if
+       end if
+
+       ! 7.10 Biofilm actif Palier B2 (consommation Monod, croissance/erosion, FCT 1/8 & preconditionneur)
+       if (this%config%biofilm%enabled .and. &
+           (this%config%biofilm%reaction_enabled .or. this%config%biofilm%growth_enabled)) then
+          bio_accum_steps = bio_accum_steps + 1
+          bio_accum_dt = bio_accum_dt + dt
+          if ((.not. this%config%biofilm%growth_enabled) .or. &
+              bio_accum_steps >= this%config%biofilm%update_interval) then
+             dt_bio = bio_accum_dt * max(0.0_dp, this%config%biofilm%time_accel)
+             call step_biofilm_growth(this%fields, this%mesh, this%config, dt_bio, bio_changed)
+             if (bio_changed) then
+                if (this%config%turbulence%enabled) then
+                   call update_turbulence_viscosity(this%fields, this%mesh, this%config)
+                   call update_physical_properties(this%fields, this%mesh, this%config, &
+                        skip_rho_update=((.not. this%config%compressible) .and. (.not. this%config%enable_two_phase)))
+                end if
+                call this%ns_solver%assemble_preconditioner_blocks(this%mesh, this%config, this%fields, dt)
+             end if
+             bio_accum_steps = 0
+             bio_accum_dt = 0.0_dp
           end if
        end if
 
@@ -3952,12 +3978,12 @@ contains
     logical,             intent(in) :: init_header
 
     integer  :: nx, ny, i, j, u_csv, io_stat
-    real(dp) :: dvol, b_v, e_v, ik, uc, vc
+    real(dp) :: dvol, b_v, e_v, ik, uc, vc, b_max_ref, loc_b_max, g_b_max, max_b_ratio
     real(dp) :: loc_biovol, loc_mass_bio, loc_eps_sum, loc_inv_k_max, loc_u_darcy_sum, loc_cnt
     real(dp) :: g_biovol, g_mb, g_eps_sum, g_inv_k_max, g_ud_sum, g_cnt
     real(dp) :: eps_mean, k_eff_min, u_darcy_mean
     character(len=512) :: fn
-    character(len=64)  :: s1, s2, s3, s4, s5, s6
+    character(len=64)  :: s1, s2, s3, s4, s5, s6, s7, s8, s9
 
     if (.not. this%config%biofilm%enabled .or. .not. allocated(this%fields%B) .or. &
         .not. allocated(this%fields%eps_f)) return
@@ -3965,13 +3991,15 @@ contains
     nx = this%mesh%nx_local
     ny = this%mesh%ny_local
     dvol = this%mesh%dx * this%mesh%dy
+    b_max_ref = max(1.0e-12_dp, this%config%biofilm%rho_bio * max(0.0_dp, 1.0_dp - this%config%biofilm%eps_min))
     loc_biovol = 0.0_dp; loc_mass_bio = 0.0_dp
     loc_eps_sum = 0.0_dp; loc_inv_k_max = 0.0_dp
-    loc_u_darcy_sum = 0.0_dp; loc_cnt = 0.0_dp
+    loc_u_darcy_sum = 0.0_dp; loc_cnt = 0.0_dp; loc_b_max = 0.0_dp
 
     do j = 1, ny
        do i = 1, nx
           b_v = this%fields%B(i, j)
+          loc_b_max = max(loc_b_max, b_v)
           if (b_v > 1.0e-9_dp) then
              e_v = this%fields%eps_f(i, j)
              ik  = merge(this%fields%inv_K(i, j), 0.0_dp, allocated(this%fields%inv_K))
@@ -3993,10 +4021,12 @@ contains
     g_inv_k_max = global_max(this%mesh, loc_inv_k_max)
     g_ud_sum    = global_sum(this%mesh, loc_u_darcy_sum)
     g_cnt       = global_sum(this%mesh, loc_cnt)
+    g_b_max     = global_max(this%mesh, loc_b_max)
 
     eps_mean     = merge(g_eps_sum / g_cnt, 1.0_dp, g_cnt > 0.5_dp)
     k_eff_min    = merge(1.0_dp / g_inv_k_max, 0.0_dp, g_inv_k_max > 1.0e-12_dp)
     u_darcy_mean = merge(g_ud_sum / g_cnt, 0.0_dp, g_cnt > 0.5_dp)
+    max_b_ratio  = g_b_max / b_max_ref
 
     if (this%mesh%rank == 0) then
        fn = trim(this%config%output_dir) // "/biofilm_diagnostics.csv"
@@ -4007,7 +4037,8 @@ contains
        end if
        if (io_stat == 0) then
           if (init_header) then
-             write(u_csv, '(A)') "step,t,biovolume,mass_bio,eps_mean_bio,k_eff_min,u_darcy_mean"
+             write(u_csv, '(A)') "step,t,biovolume,mass_bio,eps_mean_bio,k_eff_min,u_darcy_mean," // &
+                                 "max_biomass_ratio,substrate_consumed_rate,detached_mass_step"
           end if
           write(s1, '(ES20.10E3)') t_cur
           write(s2, '(ES20.10E3)') g_biovol
@@ -4015,8 +4046,12 @@ contains
           write(s4, '(ES20.10E3)') eps_mean
           write(s5, '(ES20.10E3)') k_eff_min
           write(s6, '(ES20.10E3)') u_darcy_mean
-          write(u_csv, '(I0,6(",",A))') step, trim(adjustl(s1)), trim(adjustl(s2)), &
-               trim(adjustl(s3)), trim(adjustl(s4)), trim(adjustl(s5)), trim(adjustl(s6))
+          write(s7, '(ES20.10E3)') max_b_ratio
+          write(s8, '(ES20.10E3)') this%fields%biofilm_substrate_rate
+          write(s9, '(ES20.10E3)') this%fields%biofilm_detached_mass
+          write(u_csv, '(I0,9(",",A))') step, trim(adjustl(s1)), trim(adjustl(s2)), &
+               trim(adjustl(s3)), trim(adjustl(s4)), trim(adjustl(s5)), trim(adjustl(s6)), &
+               trim(adjustl(s7)), trim(adjustl(s8)), trim(adjustl(s9))
           close(u_csv)
        end if
     end if
