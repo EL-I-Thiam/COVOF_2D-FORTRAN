@@ -2880,7 +2880,8 @@ contains
           ! Face Ouest (u_i, j)
           is_wall_W = (i == 1 .and. this%mesh%is_boundary_left .and. &
                       (this%config%bc_left%btype == BC_DIRICHLET .or. this%config%bc_left%btype == BC_FREESLIP)) .or. &
-                      (is_u_face_in_obstacle(this%mesh, this%config, i, j) .and. this%config%obs_perm <= 1.0e-12_dp)
+                      (is_u_face_in_obstacle(this%mesh, this%config, i, j) .and. &
+                       get_u_obstacle_perm(this%mesh, this%config, i, j) <= 1.0e-12_dp)
           if (.not. is_wall_W) then
              rho_u = this%fields%rho_u(i, j)
              if (rho_u < 1.0e-12_dp) rho_u = 1.0_dp
@@ -2890,7 +2891,8 @@ contains
           ! Face Est (u_i+1, j)
           is_wall_E = (i == nx .and. this%mesh%is_boundary_right .and. &
                       (this%config%bc_right%btype == BC_DIRICHLET .or. this%config%bc_right%btype == BC_FREESLIP)) .or. &
-                      (is_u_face_in_obstacle(this%mesh, this%config, i + 1, j) .and. this%config%obs_perm <= 1.0e-12_dp)
+                      (is_u_face_in_obstacle(this%mesh, this%config, i + 1, j) .and. &
+                       get_u_obstacle_perm(this%mesh, this%config, i + 1, j) <= 1.0e-12_dp)
           if (.not. is_wall_E) then
              rho_u = this%fields%rho_u(i + 1, j)
              if (rho_u < 1.0e-12_dp) rho_u = 1.0_dp
@@ -2900,7 +2902,8 @@ contains
           ! Face Sud (v_i, j)
           is_wall_S = (j == 1 .and. this%mesh%is_boundary_bottom .and. &
                       (this%config%bc_bottom%btype == BC_DIRICHLET .or. this%config%bc_bottom%btype == BC_FREESLIP)) .or. &
-                      (is_v_face_in_obstacle(this%mesh, this%config, i, j) .and. this%config%obs_perm <= 1.0e-12_dp)
+                      (is_v_face_in_obstacle(this%mesh, this%config, i, j) .and. &
+                       get_v_obstacle_perm(this%mesh, this%config, i, j) <= 1.0e-12_dp)
           if (.not. is_wall_S) then
              rho_v = this%fields%rho_v(i, j)
              if (rho_v < 1.0e-12_dp) rho_v = 1.0_dp
@@ -2910,7 +2913,8 @@ contains
           ! Face Nord (v_i, j+1)
           is_wall_N = (j == ny .and. this%mesh%is_boundary_top .and. &
                       (this%config%bc_top%btype == BC_DIRICHLET .or. this%config%bc_top%btype == BC_FREESLIP)) .or. &
-                      (is_v_face_in_obstacle(this%mesh, this%config, i, j + 1) .and. this%config%obs_perm <= 1.0e-12_dp)
+                      (is_v_face_in_obstacle(this%mesh, this%config, i, j + 1) .and. &
+                       get_v_obstacle_perm(this%mesh, this%config, i, j + 1) <= 1.0e-12_dp)
           if (.not. is_wall_N) then
              rho_v = this%fields%rho_v(i, j + 1)
              if (rho_v < 1.0e-12_dp) rho_v = 1.0_dp
@@ -2983,7 +2987,8 @@ contains
                     (this%config%bc_left%btype == BC_DIRICHLET .or. this%config%bc_left%btype == BC_FREESLIP)) .or. &
                     (i == u_nx .and. this%mesh%is_boundary_right .and. &
                     (this%config%bc_right%btype == BC_DIRICHLET .or. this%config%bc_right%btype == BC_FREESLIP)) .or. &
-                    (is_u_face_in_obstacle(this%mesh, this%config, i, j) .and. this%config%obs_perm <= 1.0e-12_dp)
+                    (is_u_face_in_obstacle(this%mesh, this%config, i, j) .and. &
+                     get_u_obstacle_perm(this%mesh, this%config, i, j) <= 1.0e-12_dp)
           if (is_wall) cycle
 
           rho_u = this%fields%rho_u(i, j)
@@ -3016,7 +3021,8 @@ contains
                     (this%config%bc_bottom%btype == BC_DIRICHLET .or. this%config%bc_bottom%btype == BC_FREESLIP)) .or. &
                     (j == v_ny .and. this%mesh%is_boundary_top .and. &
                     (this%config%bc_top%btype == BC_DIRICHLET .or. this%config%bc_top%btype == BC_FREESLIP)) .or. &
-                    (is_v_face_in_obstacle(this%mesh, this%config, i, j) .and. this%config%obs_perm <= 1.0e-12_dp)
+                    (is_v_face_in_obstacle(this%mesh, this%config, i, j) .and. &
+                     get_v_obstacle_perm(this%mesh, this%config, i, j) <= 1.0e-12_dp)
           if (is_wall) cycle
 
           rho_v = this%fields%rho_v(i, j)

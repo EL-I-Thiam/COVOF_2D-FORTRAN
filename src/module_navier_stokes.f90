@@ -22,6 +22,7 @@ module module_navier_stokes
 
   public :: navier_stokes_t
   public :: is_u_face_in_obstacle, is_v_face_in_obstacle
+  public :: get_u_obstacle_perm, get_v_obstacle_perm
 
   type :: navier_stokes_t
     ! Déclaration de variable locale / paramètre de calcul
@@ -77,74 +78,110 @@ module module_navier_stokes
 contains
 
   !-----------------------------------------------------------------------------
-  ! Détection si une face de vitesse normale u(i, j) est dans un obstacle solide
+  ! Interrogation uniforme des obstacles Brinkman en (x, y)
   !-----------------------------------------------------------------------------
-  pure function is_u_face_in_obstacle(mesh, cfg, i, j) result(in_obs)
-    ! Déclaration de variable locale / paramètre de calcul
-    type(mesh_2d_t), intent(in)   :: mesh
-    ! Déclaration de variable locale / paramètre de calcul
-    type(config_t), intent(in)    :: cfg
-    ! Déclaration de variable locale / paramètre de calcul
-    integer, intent(in)           :: i, j
-    ! Déclaration de variable locale / paramètre de calcul
-    logical                       :: in_obs
-    ! Déclaration de variable locale / paramètre de calcul
-    real(dp) :: x_f, y_c
+  pure subroutine query_obstacle_at_point(cfg, x, y, in_obs, perm)
+    type(config_t), intent(in)  :: cfg
+    real(dp),       intent(in)  :: x, y
+    logical,        intent(out) :: in_obs
+    real(dp),       intent(out) :: perm
     integer :: ko
 
     in_obs = .false.
-    x_f = x_face(mesh, i)
-    y_c = y_center(mesh, j)
+    perm = 0.0_dp
     if (allocated(cfg%obstacles) .and. size(cfg%obstacles) > 0) then
        do ko = 1, size(cfg%obstacles)
-          if (is_in_obstacle(x_f, y_c, cfg%obstacles(ko)%obs_type, cfg%obstacles(ko)%x0, &
+          if (is_in_obstacle(x, y, cfg%obstacles(ko)%obs_type, cfg%obstacles(ko)%x0, &
                              cfg%obstacles(ko)%y0, cfg%obstacles(ko)%x1, cfg%obstacles(ko)%y1, &
-                             cfg%obstacles(ko)%xc, cfg%obstacles(ko)%yc, cfg%obstacles(ko)%radius)) then
+                             cfg%obstacles(ko)%xc, cfg%obstacles(ko)%yc, cfg%obstacles(ko)%radius, &
+                             cfg%obstacles(ko)%amplitude, cfg%obstacles(ko)%wavelength, &
+                             cfg%obstacles(ko)%phase)) then
              in_obs = .true.
+             perm = cfg%obstacles(ko)%permeability
              return
           end if
        end do
        return
     end if
     if (.not. cfg%obs_enabled) return
-    in_obs = is_in_obstacle(x_f, y_c, cfg%obs_type, cfg%obs_x0, cfg%obs_y0, &
-                            cfg%obs_x1, cfg%obs_y1, cfg%obs_xc, cfg%obs_yc, cfg%obs_radius)
+    if (is_in_obstacle(x, y, cfg%obs_type, cfg%obs_x0, cfg%obs_y0, &
+                       cfg%obs_x1, cfg%obs_y1, cfg%obs_xc, cfg%obs_yc, cfg%obs_radius)) then
+       in_obs = .true.
+       perm = cfg%obs_perm
+    end if
+  end subroutine query_obstacle_at_point
+
+  !-----------------------------------------------------------------------------
+  ! Détection si une face de vitesse normale u(i, j) est dans un obstacle solide
+  !-----------------------------------------------------------------------------
+  pure function is_u_face_in_obstacle(mesh, cfg, i, j) result(in_obs)
+    type(mesh_2d_t), intent(in)   :: mesh
+    type(config_t), intent(in)    :: cfg
+    integer, intent(in)           :: i, j
+    logical                       :: in_obs
+    real(dp) :: perm_dummy
+
+    call query_obstacle_at_point(cfg, x_face(mesh, i), y_center(mesh, j), in_obs, perm_dummy)
   end function is_u_face_in_obstacle
+
+  !-----------------------------------------------------------------------------
+  ! Perméabilité de Darcy-Brinkman associée à une face u(i, j)
+  !-----------------------------------------------------------------------------
+  pure function get_u_obstacle_perm(mesh, cfg, i, j) result(perm)
+    type(mesh_2d_t), intent(in) :: mesh
+    type(config_t), intent(in)  :: cfg
+    integer, intent(in)         :: i, j
+    real(dp)                    :: perm
+    logical :: in_obs
+
+    call query_obstacle_at_point(cfg, x_face(mesh, i), y_center(mesh, j), in_obs, perm)
+  end function get_u_obstacle_perm
 
   !-----------------------------------------------------------------------------
   ! Détection si une face de vitesse normale v(i, j) est dans un obstacle solide
   !-----------------------------------------------------------------------------
   pure function is_v_face_in_obstacle(mesh, cfg, i, j) result(in_obs)
-    ! Déclaration de variable locale / paramètre de calcul
     type(mesh_2d_t), intent(in)   :: mesh
-    ! Déclaration de variable locale / paramètre de calcul
     type(config_t), intent(in)    :: cfg
-    ! Déclaration de variable locale / paramètre de calcul
     integer, intent(in)           :: i, j
-    ! Déclaration de variable locale / paramètre de calcul
     logical                       :: in_obs
-    ! Déclaration de variable locale / paramètre de calcul
-    real(dp) :: x_c, y_f
-    integer :: ko
+    real(dp) :: perm_dummy
 
-    in_obs = .false.
-    x_c = x_center(mesh, i)
-    y_f = y_face(mesh, j)
-    if (allocated(cfg%obstacles) .and. size(cfg%obstacles) > 0) then
-       do ko = 1, size(cfg%obstacles)
-          if (is_in_obstacle(x_c, y_f, cfg%obstacles(ko)%obs_type, cfg%obstacles(ko)%x0, &
-                             cfg%obstacles(ko)%y0, cfg%obstacles(ko)%x1, cfg%obstacles(ko)%y1, &
-                             cfg%obstacles(ko)%xc, cfg%obstacles(ko)%yc, cfg%obstacles(ko)%radius)) then
-             in_obs = .true.
-             return
-          end if
-       end do
-       return
-    end if
-    if (.not. cfg%obs_enabled) return
-    in_obs = is_in_obstacle(x_c, y_f, cfg%obs_type, cfg%obs_x0, cfg%obs_y0, &
-                            cfg%obs_x1, cfg%obs_y1, cfg%obs_xc, cfg%obs_yc, cfg%obs_radius)
+    call query_obstacle_at_point(cfg, x_center(mesh, i), y_face(mesh, j), in_obs, perm_dummy)
   end function is_v_face_in_obstacle
+
+  !-----------------------------------------------------------------------------
+  ! Perméabilité de Darcy-Brinkman associée à une face v(i, j)
+  !-----------------------------------------------------------------------------
+  pure function get_v_obstacle_perm(mesh, cfg, i, j) result(perm)
+    type(mesh_2d_t), intent(in) :: mesh
+    type(config_t), intent(in)  :: cfg
+    integer, intent(in)         :: i, j
+    real(dp)                    :: perm
+    logical :: in_obs
+
+    call query_obstacle_at_point(cfg, x_center(mesh, i), y_face(mesh, j), in_obs, perm)
+  end function get_v_obstacle_perm
+
+  pure logical function has_bottom_rough_log_wall(cfg)
+    type(config_t), intent(in) :: cfg
+
+    has_bottom_rough_log_wall = (cfg%turbulence%enabled .and. &
+                                 trim(cfg%turbulence%wall_stress_model) == "LOG_LAW" .and. &
+                                 cfg%turbulence%roughness_ks > 0.0_dp)
+  end function has_bottom_rough_log_wall
+
+  pure real(dp) function bottom_rough_log_coeff(mesh, cfg, f_ref, i)
+    type(mesh_2d_t),     intent(in) :: mesh
+    type(config_t),      intent(in) :: cfg
+    type(flow_fields_t), intent(in) :: f_ref
+    integer,             intent(in) :: i
+    real(dp) :: rho_u, du
+
+    rho_u = f_ref%rho_u(i, 1)
+    du = abs(f_ref%u(i, 1) - cfg%bc_bottom%u)
+    bottom_rough_log_coeff = rho_u * nikuradse_log_coeff(mesh%dy, cfg%turbulence%roughness_ks) * du * mesh%dx
+  end function bottom_rough_log_coeff
 
   !-----------------------------------------------------------------------------
   ! Initialisation du solveur Navier-Stokes et comptage des DDLs possédés
@@ -445,7 +482,7 @@ contains
     ! Déclaration de variable locale / paramètre de calcul
     logical  :: is_wall_bot, is_wall_top, in_obs, is_solid_obs, has_ee, has_ww, has_nn, has_ss, use_conv, use_gear
     logical  :: r_has_l, r_has_r, r_has_b, r_has_t
-    real(dp) :: phi_E, phi_W, phi_N, phi_S, q_ee, q_ww, q_nn, q_ss
+    real(dp) :: phi_E, phi_W, phi_N, phi_S, q_ee, q_ww, q_nn, q_ss, perm_obs
     real(dp), allocatable :: u_m1_y(:), u_p2_y(:), u_m1_x(:), u_p2_x(:)
     real(dp), allocatable :: v_m1_y(:), v_p2_y(:), v_m1_x(:), v_p2_x(:)
 
@@ -543,7 +580,8 @@ contains
 
         ! Face dans un obstacle solide (adhérence nulle si imperméable)
         if (is_u_face_in_obstacle(mesh, cfg, i, j)) then
-          if (cfg%obs_perm <= 1.0e-12_dp) then
+          perm_obs = get_u_obstacle_perm(mesh, cfg, i, j)
+          if (perm_obs <= 1.0e-12_dp) then
             y(dof) = diag_bc * tf%u(i, j)
             cycle
           end if
@@ -632,8 +670,13 @@ contains
         shear_N = mu_node_N * ((tf%u(i, j + 1) - tf%u(i, j)) / dy + &
                                (tf%v(i, j + 1) - tf%v(i - 1, j + 1)) / dx) * dx
         ! Affectation et calcul numérique
-        shear_S = mu_node_S * ((tf%u(i, j) - tf%u(i, j - 1)) / dy + &
-                               (tf%v(i, j) - tf%v(i - 1, j)) / dx) * dx
+        if (j == 1 .and. mesh%is_boundary_bottom .and. cfg%bc_bottom%btype == BC_DIRICHLET .and. &
+            has_bottom_rough_log_wall(cfg) .and. (.not. is_u_face_in_obstacle(mesh, cfg, i, j))) then
+          shear_S = bottom_rough_log_coeff(mesh, cfg, fields_old, i) * tf%u(i, j)
+        else
+          shear_S = mu_node_S * ((tf%u(i, j) - tf%u(i, j - 1)) / dy + &
+                                 (tf%v(i, j) - tf%v(i - 1, j)) / dx) * dx
+        end if
         ! Affectation et calcul numérique
         val = val - (shear_N - shear_S)
 
@@ -661,9 +704,10 @@ contains
 
         ! Traînée poreuse de Darcy-Brinkman pour obstacle perméable
         if (is_u_face_in_obstacle(mesh, cfg, i, j)) then
-          if (cfg%obs_perm > 1.0e-12_dp) then
+          perm_obs = get_u_obstacle_perm(mesh, cfg, i, j)
+          if (perm_obs > 1.0e-12_dp) then
             val = val + (0.5_dp * (laminar_mu_cell(fields_old, i - 1, j) + &
-                                   laminar_mu_cell(fields_old, i, j)) / cfg%obs_perm) * dvol * tf%u(i, j)
+                                   laminar_mu_cell(fields_old, i, j)) / perm_obs) * dvol * tf%u(i, j)
           end if
         end if
 
@@ -698,7 +742,7 @@ contains
                        (cfg%bc_top%btype == BC_DIRICHLET .or. cfg%bc_top%btype == BC_FREESLIP))
         ! Affectation et calcul numérique
         in_obs = is_v_face_in_obstacle(mesh, cfg, i, j)
-        is_solid_obs = in_obs .and. (cfg%obs_perm <= 1.0e-12_dp)
+        is_solid_obs = in_obs .and. (get_v_obstacle_perm(mesh, cfg, i, j) <= 1.0e-12_dp)
 
         ! Évaluation de la condition logique
         if (is_wall_bot .or. is_wall_top .or. is_solid_obs) then
@@ -819,9 +863,10 @@ contains
 
         ! Traînée poreuse de Darcy-Brinkman pour obstacle perméable
         if (in_obs) then
-          if (cfg%obs_perm > 1.0e-12_dp) then
+          perm_obs = get_v_obstacle_perm(mesh, cfg, i, j)
+          if (perm_obs > 1.0e-12_dp) then
             val = val + (0.5_dp * (laminar_mu_cell(fields_old, i, j - 1) + &
-                                   laminar_mu_cell(fields_old, i, j)) / cfg%obs_perm) * dvol * tf%v(i, j)
+                                   laminar_mu_cell(fields_old, i, j)) / perm_obs) * dvol * tf%v(i, j)
           end if
         end if
 
@@ -995,7 +1040,7 @@ contains
 
         ! Évaluation de la condition logique
         if (is_u_face_in_obstacle(mesh, cfg, i, j)) then
-          if (cfg%obs_perm <= 1.0e-12_dp) then
+          if (get_u_obstacle_perm(mesh, cfg, i, j) <= 1.0e-12_dp) then
             rhs(dof) = 0.0_dp
             cycle
           end if
@@ -1090,12 +1135,16 @@ contains
         end if
         ! Évaluation de la condition logique
         if (j == 1 .and. mesh%is_boundary_bottom .and. cfg%bc_bottom%btype == BC_DIRICHLET) then
-          ! Calcul de la viscosité dynamique locale (harmonique aux nœuds)
-          mu_S = fields%mu_node(i, j)
-          if (mesh%ny_local >= 2) then
-             val = val + mu_S * ((8.0_dp / 3.0_dp) * cfg%bc_bottom%u / dy) * dx
+          if (has_bottom_rough_log_wall(cfg) .and. (.not. is_u_face_in_obstacle(mesh, cfg, i, j))) then
+             val = val + bottom_rough_log_coeff(mesh, cfg, fields, i) * cfg%bc_bottom%u
           else
-             val = val + mu_S * (2.0_dp * cfg%bc_bottom%u / dy) * dx
+             ! Calcul de la viscosité dynamique locale (harmonique aux nœuds)
+             mu_S = fields%mu_node(i, j)
+             if (mesh%ny_local >= 2) then
+                val = val + mu_S * ((8.0_dp / 3.0_dp) * cfg%bc_bottom%u / dy) * dx
+             else
+                val = val + mu_S * (2.0_dp * cfg%bc_bottom%u / dy) * dx
+             end if
           end if
         end if
 
@@ -1121,7 +1170,7 @@ contains
 
         ! Évaluation de la condition logique
         if (is_v_face_in_obstacle(mesh, cfg, i, j)) then
-          if (cfg%obs_perm <= 1.0e-12_dp) then
+          if (get_v_obstacle_perm(mesh, cfg, i, j) <= 1.0e-12_dp) then
             rhs(dof) = 0.0_dp
             cycle
           end if
@@ -1312,7 +1361,7 @@ contains
     real(dp) :: L0, t0, u0, p0, g_norm, sigma_val, mu_max, u_grav, u_cap
     real(dp) :: loc_u_max, loc_p_max, u_max, p_max, uc, vc, spd, p_abs
     real(dp) :: rho_M, mu_M, t_unsteady, t_inert, t_grav, t_press, t_visc, t_cap, t_brinkman, r_loc
-    real(dp) :: alpha_time, dvol, xc, yc
+    real(dp) :: alpha_time, dvol, xc, yc, perm_cell
     logical  :: in_cell_obs
 
     if (.not. allocated(fields%r_aal)) then
@@ -1391,17 +1440,12 @@ contains
         t_visc     = mu_M
         t_cap      = sigma_val / u0
         t_brinkman = 0.0_dp
-        if (cfg%obs_enabled .and. cfg%obs_perm > 1.0e-12_dp) then
+        if (cfg%obs_enabled .or. (allocated(cfg%obstacles) .and. size(cfg%obstacles) > 0)) then
           xc = x_center(mesh, i)
           yc = y_center(mesh, j)
-          if (cfg%obs_type == OBS_CYLINDER) then
-            in_cell_obs = ((xc - cfg%obs_xc)**2 + (yc - cfg%obs_yc)**2 <= cfg%obs_radius**2)
-          else
-            in_cell_obs = (xc >= cfg%obs_x0 - 1.0e-9_dp .and. xc <= cfg%obs_x1 + 1.0e-9_dp .and. &
-                           yc >= cfg%obs_y0 - 1.0e-9_dp .and. yc <= cfg%obs_y1 + 1.0e-9_dp)
-          end if
-          if (in_cell_obs) then
-            t_brinkman = mu_M * (dvol / cfg%obs_perm)
+          call query_obstacle_at_point(cfg, xc, yc, in_cell_obs, perm_cell)
+          if (in_cell_obs .and. perm_cell > 1.0e-12_dp) then
+            t_brinkman = mu_M * (dvol / perm_cell)
           end if
         end if
 
@@ -1502,7 +1546,7 @@ contains
     real(dp) :: cE, cW, cN, cS, cN_raw, cS_raw, cN_visc, cS_visc, diag_wall_y, cN_extra, cS_extra
     real(dp) :: cE_raw, cW_raw, cE_visc, cW_visc, diag_wall_x
     real(dp) :: F_E, F_W, F_N, F_S, conv_diag, conv_W, conv_E, conv_S, conv_N
-    real(dp) :: al_E, al_W, al_N, al_S, r_E, r_W, r_N, r_S, brink, newt, mu_avg_obs, aP
+    real(dp) :: al_E, al_W, al_N, al_S, r_E, r_W, r_N, r_S, brink, newt, mu_avg_obs, aP, perm_obs
     real(dp) :: reg_p, diag_comp, visc_elong_coeff
     real(dp) :: u_aP_2d(0:mesh%nx_local+1, 0:mesh%ny_local+1)
     real(dp) :: v_aP_2d(0:mesh%nx_local+1, 0:mesh%ny_local+1)
@@ -1544,7 +1588,7 @@ contains
         Du = (alpha_time * rho_u / dt_safe) * dvol
         if (Du <= 1.0e-30_dp) Du = 1.0_dp
 
-        is_solid_obs = is_u_face_in_obstacle(mesh, cfg, i, j) .and. (cfg%obs_perm <= 1.0e-12_dp)
+        is_solid_obs = is_u_face_in_obstacle(mesh, cfg, i, j) .and. (get_u_obstacle_perm(mesh, cfg, i, j) <= 1.0e-12_dp)
         if (i == 1 .and. mesh%is_boundary_left) then
           this%diag_u(dof) = Du
           u_aP_2d(i, j) = Du
@@ -1585,7 +1629,9 @@ contains
 
         if (j == 1 .and. mesh%is_boundary_bottom) then
           if (cfg%bc_bottom%btype == BC_DIRICHLET) then
-            if (ny >= 2) then
+            if (has_bottom_rough_log_wall(cfg) .and. (.not. is_u_face_in_obstacle(mesh, cfg, i, j))) then
+              diag_wall_y = diag_wall_y + bottom_rough_log_coeff(mesh, cfg, fields, i)
+            else if (ny >= 2) then
               diag_wall_y = diag_wall_y + 3.0_dp * cS_raw
               cN_extra    = cN_extra + cS_raw / 3.0_dp
             else
@@ -1629,9 +1675,10 @@ contains
 
         brink = 0.0_dp
         if (is_u_face_in_obstacle(mesh, cfg, i, j)) then
-          if (cfg%obs_perm > 1.0e-12_dp) then
+          perm_obs = get_u_obstacle_perm(mesh, cfg, i, j)
+          if (perm_obs > 1.0e-12_dp) then
             mu_avg_obs = 0.5_dp * (laminar_mu_cell(fields, i - 1, j) + laminar_mu_cell(fields, i, j))
-            brink = (mu_avg_obs / cfg%obs_perm) * dvol
+            brink = (mu_avg_obs / perm_obs) * dvol
           end if
         end if
 
@@ -1664,7 +1711,7 @@ contains
         Dv = (alpha_time * rho_v / dt_safe) * dvol
         if (Dv <= 1.0e-30_dp) Dv = 1.0_dp
 
-        is_solid_obs = is_v_face_in_obstacle(mesh, cfg, i, j) .and. (cfg%obs_perm <= 1.0e-12_dp)
+        is_solid_obs = is_v_face_in_obstacle(mesh, cfg, i, j) .and. (get_v_obstacle_perm(mesh, cfg, i, j) <= 1.0e-12_dp)
         is_wall = (j == 1 .and. mesh%is_boundary_bottom .and. &
                    (cfg%bc_bottom%btype == BC_DIRICHLET .or. cfg%bc_bottom%btype == BC_FREESLIP)) .or. &
                   (j == v_ny .and. mesh%is_boundary_top .and. &
@@ -1738,9 +1785,10 @@ contains
 
         brink = 0.0_dp
         if (is_v_face_in_obstacle(mesh, cfg, i, j)) then
-          if (cfg%obs_perm > 1.0e-12_dp) then
+          perm_obs = get_v_obstacle_perm(mesh, cfg, i, j)
+          if (perm_obs > 1.0e-12_dp) then
             mu_avg_obs = 0.5_dp * (laminar_mu_cell(fields, i, j - 1) + laminar_mu_cell(fields, i, j))
-            brink = (mu_avg_obs / cfg%obs_perm) * dvol
+            brink = (mu_avg_obs / perm_obs) * dvol
           end if
         end if
 
@@ -1778,7 +1826,7 @@ contains
 
           is_wall = (i == 1 .and. mesh%is_boundary_left .and. &
                      (cfg%bc_left%btype == BC_DIRICHLET .or. cfg%bc_left%btype == BC_FREESLIP)) .or. &
-                    (is_u_face_in_obstacle(mesh, cfg, i, j) .and. cfg%obs_perm <= 1.0e-12_dp)
+                    (is_u_face_in_obstacle(mesh, cfg, i, j) .and. get_u_obstacle_perm(mesh, cfg, i, j) <= 1.0e-12_dp)
           if (.not. is_wall) then
             Du = u_aP_2d(i, j)
             this%schur_aW(i, j) = (dy * dy) / max(1.0e-30_dp, Du)
@@ -1786,7 +1834,7 @@ contains
 
           is_wall = (i == nx .and. mesh%is_boundary_right .and. &
                      (cfg%bc_right%btype == BC_DIRICHLET .or. cfg%bc_right%btype == BC_FREESLIP)) .or. &
-                    (is_u_face_in_obstacle(mesh, cfg, i + 1, j) .and. cfg%obs_perm <= 1.0e-12_dp)
+                    (is_u_face_in_obstacle(mesh, cfg, i + 1, j) .and. get_u_obstacle_perm(mesh, cfg, i + 1, j) <= 1.0e-12_dp)
           if (.not. is_wall) then
             Du = u_aP_2d(i + 1, j)
             this%schur_aE(i, j) = (dy * dy) / max(1.0e-30_dp, Du)
@@ -1794,7 +1842,7 @@ contains
 
           is_wall = (j == 1 .and. mesh%is_boundary_bottom .and. &
                      (cfg%bc_bottom%btype == BC_DIRICHLET .or. cfg%bc_bottom%btype == BC_FREESLIP)) .or. &
-                    (is_v_face_in_obstacle(mesh, cfg, i, j) .and. cfg%obs_perm <= 1.0e-12_dp)
+                    (is_v_face_in_obstacle(mesh, cfg, i, j) .and. get_v_obstacle_perm(mesh, cfg, i, j) <= 1.0e-12_dp)
           if (.not. is_wall) then
             Dv = v_aP_2d(i, j)
             this%schur_aS(i, j) = (dx * dx) / max(1.0e-30_dp, Dv)
@@ -1802,7 +1850,7 @@ contains
 
           is_wall = (j == ny .and. mesh%is_boundary_top .and. &
                      (cfg%bc_top%btype == BC_DIRICHLET .or. cfg%bc_top%btype == BC_FREESLIP)) .or. &
-                    (is_v_face_in_obstacle(mesh, cfg, i, j + 1) .and. cfg%obs_perm <= 1.0e-12_dp)
+                    (is_v_face_in_obstacle(mesh, cfg, i, j + 1) .and. get_v_obstacle_perm(mesh, cfg, i, j + 1) <= 1.0e-12_dp)
           if (.not. is_wall) then
             Dv = v_aP_2d(i, j + 1)
             this%schur_aN(i, j) = (dx * dx) / max(1.0e-30_dp, Dv)

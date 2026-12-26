@@ -17,7 +17,7 @@
 module module_scalar_vsm
   use module_precision, only: dp
   use module_constants
-  use module_mesh,      only: mesh_2d_t, x_face, y_face, x_center, y_center
+  use module_mesh,      only: mesh_2d_t, x_face, y_face, x_center, y_center, nikuradse_log_coeff
   use module_config,    only: config_t, vsm_config_t, bc_t, scalar_transport_config_t, sediment_config_t, turbulence_config_t
   use module_fields,    only: flow_fields_t
   use module_mpi_comm,  only: exchange_halos_scalar, accumulate_cell_halo, &
@@ -2855,14 +2855,14 @@ contains
   end subroutine vsm_build_effective_diffusivity
 
   pure function compute_bed_shear_stress(mesh, fields, cfg_s, i, j, is_obs_top, &
-                                         turb_enabled, wall_stress_model, bed_Cd, u_star) result(tau_b)
+                                         turb_enabled, wall_stress_model, bed_Cd, u_star, roughness_ks) result(tau_b)
     type(mesh_2d_t),     intent(in) :: mesh
     type(flow_fields_t), intent(in) :: fields
     type(config_t),      intent(in) :: cfg_s
     integer,             intent(in) :: i, j
     logical,             intent(in) :: is_obs_top, turb_enabled
     character(len=*),    intent(in) :: wall_stress_model
-    real(dp),            intent(in) :: bed_Cd, u_star
+    real(dp),            intent(in) :: bed_Cd, u_star, roughness_ks
     real(dp) :: tau_b, dy, u_c, du, rho_c, cd_eff, mu_w
 
     dy = mesh%dy
@@ -2882,7 +2882,9 @@ contains
           tau_b = rho_c * max(0.0_dp, bed_Cd) * du * du
           return
        else if (trim(wall_stress_model) == "LOG_LAW") then
-          if (u_star > 0.0_dp) then
+          if (roughness_ks > 0.0_dp) then
+             tau_b = rho_c * nikuradse_log_coeff(dy, roughness_ks) * du * du
+          else if (u_star > 0.0_dp) then
              tau_b = rho_c * u_star * u_star
           else
              cd_eff = max(1.0e-5_dp, bed_Cd)
@@ -4044,7 +4046,7 @@ contains
     integer  :: nx, ny, n_sub, sub, i, j, ierr
     real(dp) :: dy, sign_g, cfl_v, dt_sub, s_dn, s_up, s_donor, v_sed, s_uu, s_face, flux_face
     real(dp) :: s_b, tau_b, pd, ws_b, D_b, avail_s, M_cur, E_b
-    real(dp) :: bed_cd_v, u_star_v
+    real(dp) :: bed_cd_v, u_star_v, r_ks_v
     character(len=32) :: w_model_v
     logical  :: is_bottom_bed, is_obs_top, has_turb
     real(dp), allocatable :: dS_col(:), mpi_flux_bot(:), mpi_flux_top(:)
@@ -4056,12 +4058,14 @@ contains
     w_model_v = "VISCOUS"
     bed_cd_v  = 0.0025_dp
     u_star_v  = 0.0_dp
+    r_ks_v    = 0.0_dp
     if (present(turb_cfg)) then
        if (turb_cfg%enabled) then
           has_turb  = .true.
           w_model_v = turb_cfg%wall_stress_model
           bed_cd_v  = turb_cfg%bed_Cd
           u_star_v  = turb_cfg%u_star
+          r_ks_v    = turb_cfg%roughness_ks
        end if
     end if
 
@@ -4167,7 +4171,7 @@ contains
 
                 s_b = max(0.0_dp, S(i, j))
                 tau_b = compute_bed_shear_stress(mesh, fields, cfg_s, i, j, is_obs_top, &
-                                                 has_turb, w_model_v, bed_cd_v, u_star_v)
+                                                 has_turb, w_model_v, bed_cd_v, u_star_v, r_ks_v)
 
                 if (sed_cfg%tau_cd <= 0.0_dp) then
                    pd = 1.0_dp
@@ -4238,7 +4242,7 @@ contains
     integer  :: nx, ny, i, j, ci, cj, ip, i_min, i_max, di, dj
     real(dp) :: theta_val, dx, dy, sign_g, v_sed, s_b, tau_b, pd, d_b, M_cur, E_b
     real(dp) :: s_top, d_top, f_adv_b, dep_mass, rem_mass, h_dS, s_old, s_new, ds, bed_cd_v, u_star_v
-    real(dp) :: xmin_p, xmax_p, ymin_p, ymax_p, ox, oy, ov, cell_area, v_cell, ds_t, w_in, phi_acc
+    real(dp) :: xmin_p, xmax_p, ymin_p, ymax_p, ox, oy, ov, cell_area, v_cell, ds_t, w_in, phi_acc, r_ks_v
     character(len=32) :: w_model_v
     logical  :: use_combined_cvi, is_bottom_bed, is_obs_top, has_turb, use_turb_g, is_top_clear_cell, is_bot_out_cell
     logical  :: dn_act, up_act, up_solid, up_air
@@ -4259,12 +4263,14 @@ contains
     w_model_v  = "VISCOUS"
     bed_cd_v   = 0.0025_dp
     u_star_v   = 0.0_dp
+    r_ks_v     = 0.0_dp
     if (present(turb_cfg)) then
        if (turb_cfg%enabled) then
           has_turb  = .true.
           w_model_v = turb_cfg%wall_stress_model
           bed_cd_v  = turb_cfg%bed_Cd
           u_star_v  = turb_cfg%u_star
+          r_ks_v    = turb_cfg%roughness_ks
           if (allocated(fields_np1%mu_t)) then
              use_turb_g = .true.
              allocate(gamma_eff_S(0:nx+1, 0:ny+1))
@@ -4371,7 +4377,7 @@ contains
                    cycle
                 end if
                 tau_b = compute_bed_shear_stress(mesh, fields_np1, cfg_s, i, j, .false., &
-                                                 has_turb, w_model_v, bed_cd_v, u_star_v)
+                                                 has_turb, w_model_v, bed_cd_v, u_star_v, r_ks_v)
                 pd = merge(1.0_dp, max(0.0_dp, 1.0_dp - tau_b / sed_cfg%tau_cd), sed_cfg%tau_cd <= 0.0_dp)
                 dep_mass = merge(pd * f_adv_b, 0.0_dp, f_adv_b > 0.0_dp)
                 rem_mass = f_adv_b - dep_mass
@@ -4392,7 +4398,7 @@ contains
                 if (.not. sed_cfg%bed_flux_enabled) cycle
                 s_b = max(0.0_dp, S(i, j))
                 tau_b = compute_bed_shear_stress(mesh, fields_np1, cfg_s, i, j, .true., &
-                                                 has_turb, w_model_v, bed_cd_v, u_star_v)
+                                                 has_turb, w_model_v, bed_cd_v, u_star_v, r_ks_v)
                 pd = merge(1.0_dp, max(0.0_dp, 1.0_dp - tau_b / sed_cfg%tau_cd), sed_cfg%tau_cd <= 0.0_dp)
                 d_b = min(sed_cfg%w_s0 * s_b * pd, s_b * dy / dt)
                 M_cur = 0.0_dp
@@ -4443,7 +4449,7 @@ contains
              if (.not. sed_cfg%bed_flux_enabled) cycle
              s_b = max(0.0_dp, S(i, j))
              tau_b = compute_bed_shear_stress(mesh, fields_np1, cfg_s, i, j, is_obs_top, &
-                                              has_turb, w_model_v, bed_cd_v, u_star_v)
+                                              has_turb, w_model_v, bed_cd_v, u_star_v, r_ks_v)
              pd = merge(1.0_dp, max(0.0_dp, 1.0_dp - tau_b / sed_cfg%tau_cd), sed_cfg%tau_cd <= 0.0_dp)
              d_b = min(sed_cfg%w_s0 * s_b * pd, s_b * dy / dt)
              M_cur = 0.0_dp

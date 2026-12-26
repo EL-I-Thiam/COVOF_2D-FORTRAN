@@ -20,6 +20,7 @@ module module_mesh
   ! Export explicite des types dérivés et fonctions publiques
   public :: mesh_2d_t, init_mesh, destroy_mesh
   public :: x_face, y_face, x_center, y_center, is_in_obstacle
+  public :: rough_sinus_bed_y, nikuradse_log_coeff
 
   !-----------------------------------------------------------------------------
   ! Structure de données représentant le maillage 2D décomposé
@@ -197,17 +198,53 @@ contains
   end function y_center
 
   !=============================================================================
+  ! Fonction pure : rough_sinus_bed_y
+  ! Rôle          : Ordonnée analytique du lit sinusoïdal ROUGH_BED_SINUS en x.
+  !=============================================================================
+  pure real(dp) function rough_sinus_bed_y(x, x0, y0, amp, wavelen, phase)
+    real(dp), intent(in) :: x, x0, y0, amp, wavelen, phase
+    real(dp), parameter :: TWO_PI = 6.283185307179586476925286766559_dp
+    real(dp) :: lambda_eff
+
+    lambda_eff = merge(wavelen, 0.2_dp, wavelen > 1.0e-12_dp)
+    rough_sinus_bed_y = y0 + 0.5_dp * max(0.0_dp, amp) * &
+                        (1.0_dp + sin(TWO_PI * (x - x0) / lambda_eff + phase))
+  end function rough_sinus_bed_y
+
+  !=============================================================================
+  ! Fonction pure : nikuradse_log_coeff
+  ! Rôle          : Coefficient logarithmique C_log = (kappa / ln(1 + 30*z1/ks))^2.
+  !=============================================================================
+  pure real(dp) function nikuradse_log_coeff(dy, roughness_ks)
+    real(dp), intent(in) :: dy, roughness_ks
+    real(dp), parameter :: KAPPA = 0.41_dp
+    real(dp) :: z1, ks, denom, ratio
+
+    z1 = 0.5_dp * max(1.0e-15_dp, dy)
+    ks = max(1.0e-15_dp, roughness_ks)
+    denom = log(1.0_dp + 30.0_dp * z1 / ks)
+    if (denom <= 1.0e-12_dp) then
+       nikuradse_log_coeff = 0.0_dp
+       return
+    end if
+    ratio = KAPPA / denom
+    nikuradse_log_coeff = ratio * ratio
+  end function nikuradse_log_coeff
+
+  !=============================================================================
   ! Fonction pure : is_in_obstacle
   ! Rôle          : Teste l'appartenance d'un point (x, y) à un obstacle immergé
-  !                 (rectangle ou cylindre) pour la pénalisation de Brinkman.
+  !                 (rectangle, cylindre ou lit sinusoïdal) pour Brinkman.
   !=============================================================================
-  pure logical function is_in_obstacle(x, y, obs_type, x0, y0, x1, y1, xc, yc, r)
+  pure logical function is_in_obstacle(x, y, obs_type, x0, y0, x1, y1, xc, yc, r, amp, wavelen, phase)
     real(dp), intent(in) :: x, y        ! Coordonnées du point à tester
-    integer, intent(in)  :: obs_type    ! Type géométrique : 1=boîte, 2=cylindre
-    real(dp), intent(in) :: x0, y0      ! Coin inférieur gauche du rectangle
-    real(dp), intent(in) :: x1, y1      ! Coin supérieur droit du rectangle
+    integer, intent(in)  :: obs_type    ! Type géométrique : 1=boîte, 2=cylindre, 3=sinus
+    real(dp), intent(in) :: x0, y0      ! Coin inférieur gauche du rectangle / début sinus
+    real(dp), intent(in) :: x1, y1      ! Coin supérieur droit du rectangle / fin sinus
     real(dp), intent(in) :: xc, yc      ! Centre du disque cylindrique
     real(dp), intent(in) :: r           ! Rayon du disque
+    real(dp), intent(in), optional :: amp, wavelen, phase
+    real(dp) :: amp_v, wavelen_v, phase_v, y_bed
 
     is_in_obstacle = .false.
     if (obs_type == 1) then ! Obstacle rectangulaire (ex: marche descendante)
@@ -218,6 +255,16 @@ contains
     else if (obs_type == 2) then ! Obstacle cylindrique circulaire
        if ((x - xc)**2 + (y - yc)**2 <= r**2) then
           is_in_obstacle = .true.
+       end if
+    else if (obs_type == 3) then ! Lit ondulé sinusoïdal (ROUGH_BED_SINUS)
+       if (x >= x0 - 1.0e-9_dp .and. x <= x1 + 1.0e-9_dp) then
+          amp_v     = 0.0_dp;  if (present(amp))     amp_v     = amp
+          wavelen_v = 0.2_dp;  if (present(wavelen)) wavelen_v = wavelen
+          phase_v   = 0.0_dp;  if (present(phase))   phase_v   = phase
+          y_bed = rough_sinus_bed_y(x, x0, y0, amp_v, wavelen_v, phase_v)
+          if (y >= -1.0e-9_dp .and. y <= y_bed + 1.0e-9_dp) then
+             is_in_obstacle = .true.
+          end if
        end if
     end if
   end function is_in_obstacle

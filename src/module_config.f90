@@ -46,6 +46,7 @@ module module_config
      integer  :: obs_type = OBS_NONE
      real(dp) :: x0 = 0.0_dp, y0 = 0.0_dp, x1 = 0.0_dp, y1 = 0.0_dp
      real(dp) :: xc = 0.0_dp, yc = 0.0_dp, radius = 0.0_dp
+     real(dp) :: amplitude = 0.0_dp, wavelength = 0.2_dp, phase = 0.0_dp
      real(dp) :: permeability = 1.0e-40_dp
   end type obstacle_t
 
@@ -129,6 +130,7 @@ module module_config
      real(dp) :: channel_height = 0.0_dp
      character(len=32) :: wall_stress_model = "VISCOUS"
      real(dp) :: bed_Cd = 0.0025_dp
+     real(dp) :: roughness_ks = 0.0_dp
      logical :: fix_thermal_boussinesq_sign = .false.
   end type turbulence_config_t
 
@@ -624,47 +626,134 @@ contains
     ! Appel de sous-programme modulaire
     call parse_bc(buf, "boundary_conditions.top", cfg%bc_top)
 
-    ! Obstacles (multi-obstacles P2 + rétrocompatibilité obs_*)
+    ! Obstacles (multi-obstacles P2 + générateurs Palier B0 + rétrocompatibilité obs_*)
     block
+      integer, parameter :: IK64 = selected_int_kind(18)
+      real(dp), parameter :: TWO_PI_OBS = 6.283185307179586476925286766559_dp
       character(len=:), allocatable :: arr_str
       character(len=:), allocatable :: objs(:)
       character(len=32) :: otype_str
       logical :: arr_found
-      integer :: n_obs, k_o
+      integer :: n_obs, k_o, total_obs, idx_obs, seed_i
+      integer(IK64) :: rng_s
+      real(dp) :: x0_o, y0_o, x1_o, y1_o, xc_o, yc_o, rad_o, perm_o
+      real(dp) :: amp_o, wavelen_o, phase_o, d50_o, sp_o, sg_o
+      real(dp) :: x_p, r50_o, r_i, ln_sg, u1_p, u2_p, z_g
 
       call json_find_array_slice(buf, "obstacles", arr_str, arr_found)
       if (arr_found) then
          call json_extract_objects(arr_str, objs, n_obs)
          if (n_obs > 0) then
-            allocate(cfg%obstacles(n_obs))
+            total_obs = 0
             do k_o = 1, n_obs
                call json_get_string(objs(k_o), "type", otype_str, "")
-               if (trim(otype_str) == "BOX") then
-                  cfg%obstacles(k_o)%obs_type = OBS_BOX
-               else if (trim(otype_str) == "CYLINDER") then
-                  cfg%obstacles(k_o)%obs_type = OBS_CYLINDER
+               if (trim(otype_str) == "ROUGH_BED_PEBBLES") then
+                  call json_get_real(objs(k_o), "x0",      x0_o,  0.0_dp)
+                  call json_get_real(objs(k_o), "x1",      x1_o,  0.0_dp)
+                  if (x1_o <= x0_o) x1_o = cfg%lx
+                  call json_get_real(objs(k_o), "d50",     d50_o, 0.10_dp)
+                  d50_o = max(1.0e-9_dp, d50_o)
+                  call json_get_real(objs(k_o), "spacing", sp_o,  0.0_dp)
+                  if (sp_o <= 0.0_dp) sp_o = 1.2_dp * d50_o
+                  x_p = x0_o + 0.5_dp * sp_o
+                  do while (x_p <= x1_o + 1.0e-9_dp)
+                     total_obs = total_obs + 1
+                     x_p = x_p + sp_o
+                  end do
                else
-                  cfg%obstacles(k_o)%obs_type = OBS_NONE
+                  total_obs = total_obs + 1
                end if
-               call json_get_real(objs(k_o), "x0", cfg%obstacles(k_o)%x0, 0.0_dp)
-               call json_get_real(objs(k_o), "y0", cfg%obstacles(k_o)%y0, 0.0_dp)
-               call json_get_real(objs(k_o), "x1", cfg%obstacles(k_o)%x1, 0.0_dp)
-               call json_get_real(objs(k_o), "y1", cfg%obstacles(k_o)%y1, 0.0_dp)
-               call json_get_real(objs(k_o), "xc", cfg%obstacles(k_o)%xc, 0.0_dp)
-               call json_get_real(objs(k_o), "yc", cfg%obstacles(k_o)%yc, 0.0_dp)
-               call json_get_real(objs(k_o), "radius", cfg%obstacles(k_o)%radius, 0.0_dp)
-               call json_get_real(objs(k_o), "permeability", cfg%obstacles(k_o)%permeability, 1.0e-40_dp)
             end do
-            cfg%obs_enabled = .true.
-            cfg%obs_type    = cfg%obstacles(1)%obs_type
-            cfg%obs_x0      = cfg%obstacles(1)%x0
-            cfg%obs_y0      = cfg%obstacles(1)%y0
-            cfg%obs_x1      = cfg%obstacles(1)%x1
-            cfg%obs_y1      = cfg%obstacles(1)%y1
-            cfg%obs_xc      = cfg%obstacles(1)%xc
-            cfg%obs_yc      = cfg%obstacles(1)%yc
-            cfg%obs_radius  = cfg%obstacles(1)%radius
-            cfg%obs_perm    = cfg%obstacles(1)%permeability
+
+            if (total_obs > 0) then
+               allocate(cfg%obstacles(total_obs))
+               idx_obs = 0
+               do k_o = 1, n_obs
+                  call json_get_string(objs(k_o), "type",         otype_str, "")
+                  call json_get_real(objs(k_o),   "x0",           x0_o,      0.0_dp)
+                  call json_get_real(objs(k_o),   "y0",           y0_o,      0.0_dp)
+                  call json_get_real(objs(k_o),   "x1",           x1_o,      0.0_dp)
+                  call json_get_real(objs(k_o),   "y1",           y1_o,      0.0_dp)
+                  call json_get_real(objs(k_o),   "xc",           xc_o,      0.0_dp)
+                  call json_get_real(objs(k_o),   "yc",           yc_o,      0.0_dp)
+                  call json_get_real(objs(k_o),   "radius",       rad_o,     0.0_dp)
+                  call json_get_real(objs(k_o),   "permeability", perm_o,    1.0e-14_dp)
+
+                  if (trim(otype_str) == "ROUGH_BED_PEBBLES") then
+                     if (x1_o <= x0_o) x1_o = cfg%lx
+                     call json_get_real(objs(k_o), "d50",     d50_o, 0.10_dp)
+                     d50_o = max(1.0e-9_dp, d50_o)
+                     call json_get_real(objs(k_o), "spacing", sp_o,  0.0_dp)
+                     if (sp_o <= 0.0_dp) sp_o = 1.2_dp * d50_o
+                     call json_get_real(objs(k_o), "sigma_g", sg_o,  1.0_dp)
+                     sg_o = max(1.0_dp, sg_o)
+                     call json_get_int(objs(k_o),  "seed",    seed_i, 42)
+                     rng_s = int(max(1, seed_i), IK64)
+                     r50_o = 0.5_dp * d50_o
+                     ln_sg = log(sg_o)
+                     x_p = x0_o + 0.5_dp * sp_o
+                     do while (x_p <= x1_o + 1.0e-9_dp)
+                        r_i = r50_o
+                        if (sg_o > 1.0_dp) then
+                           rng_s = mod(rng_s * 16807_IK64, 2147483647_IK64)
+                           u1_p = max(1.0e-12_dp, real(rng_s, dp) / 2147483647.0_dp)
+                           rng_s = mod(rng_s * 16807_IK64, 2147483647_IK64)
+                           u2_p = real(rng_s, dp) / 2147483647.0_dp
+                           z_g = sqrt(-2.0_dp * log(u1_p)) * cos(TWO_PI_OBS * u2_p)
+                           r_i = r50_o * exp(ln_sg * z_g)
+                           r_i = max(0.5_dp * r50_o, min(1.8_dp * r50_o, r_i))
+                        end if
+                        idx_obs = idx_obs + 1
+                        cfg%obstacles(idx_obs)%obs_type     = OBS_CYLINDER
+                        cfg%obstacles(idx_obs)%xc           = x_p
+                        cfg%obstacles(idx_obs)%yc           = y0_o
+                        cfg%obstacles(idx_obs)%radius       = r_i
+                        cfg%obstacles(idx_obs)%x0           = x_p - r_i
+                        cfg%obstacles(idx_obs)%x1           = x_p + r_i
+                        cfg%obstacles(idx_obs)%y0           = y0_o - r_i
+                        cfg%obstacles(idx_obs)%y1           = y0_o + r_i
+                        cfg%obstacles(idx_obs)%permeability = perm_o
+                        x_p = x_p + sp_o
+                     end do
+                  else
+                     idx_obs = idx_obs + 1
+                     if (trim(otype_str) == "BOX") then
+                        cfg%obstacles(idx_obs)%obs_type = OBS_BOX
+                     else if (trim(otype_str) == "CYLINDER") then
+                        cfg%obstacles(idx_obs)%obs_type = OBS_CYLINDER
+                     else if (trim(otype_str) == "ROUGH_BED_SINUS") then
+                        cfg%obstacles(idx_obs)%obs_type = OBS_SINUS
+                        if (x1_o <= x0_o) x1_o = cfg%lx
+                        call json_get_real(objs(k_o), "amplitude",  amp_o,     0.05_dp)
+                        call json_get_real(objs(k_o), "wavelength", wavelen_o, 0.2_dp)
+                        call json_get_real(objs(k_o), "phase",      phase_o,   0.0_dp)
+                        cfg%obstacles(idx_obs)%amplitude  = amp_o
+                        cfg%obstacles(idx_obs)%wavelength = wavelen_o
+                        cfg%obstacles(idx_obs)%phase      = phase_o
+                     else
+                        cfg%obstacles(idx_obs)%obs_type = OBS_NONE
+                     end if
+                     cfg%obstacles(idx_obs)%x0           = x0_o
+                     cfg%obstacles(idx_obs)%y0           = y0_o
+                     cfg%obstacles(idx_obs)%x1           = x1_o
+                     cfg%obstacles(idx_obs)%y1           = y1_o
+                     cfg%obstacles(idx_obs)%xc           = xc_o
+                     cfg%obstacles(idx_obs)%yc           = yc_o
+                     cfg%obstacles(idx_obs)%radius       = rad_o
+                     cfg%obstacles(idx_obs)%permeability = perm_o
+                  end if
+               end do
+               cfg%obs_enabled = .true.
+               cfg%obs_type    = cfg%obstacles(1)%obs_type
+               cfg%obs_x0      = cfg%obstacles(1)%x0
+               cfg%obs_y0      = cfg%obstacles(1)%y0
+               cfg%obs_x1      = cfg%obstacles(1)%x1
+               cfg%obs_y1      = cfg%obstacles(1)%y1
+               cfg%obs_xc      = cfg%obstacles(1)%xc
+               cfg%obs_yc      = cfg%obstacles(1)%yc
+               cfg%obs_radius  = cfg%obstacles(1)%radius
+               cfg%obs_perm    = cfg%obstacles(1)%permeability
+            end if
          end if
       end if
       if (.not. allocated(cfg%obstacles)) then
@@ -1115,6 +1204,7 @@ contains
     call json_get_real(buf,   "turbulence.channel_height",              cfg%turbulence%channel_height,              0.0_dp)
     call json_get_string(buf, "turbulence.wall_stress_model",           cfg%turbulence%wall_stress_model,           "VISCOUS")
     call json_get_real(buf,   "turbulence.bed_Cd",                      cfg%turbulence%bed_Cd,                      0.0025_dp)
+    call json_get_real(buf,   "turbulence.roughness_ks",                cfg%turbulence%roughness_ks,                0.0_dp)
     call json_get_bool(buf,   "turbulence.fix_thermal_boussinesq_sign", cfg%turbulence%fix_thermal_boussinesq_sign, .false.)
   end subroutine load_config_from_json
 

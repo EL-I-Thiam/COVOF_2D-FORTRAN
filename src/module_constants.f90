@@ -121,6 +121,8 @@ module module_constants
   integer, parameter, public :: OBS_BOX      = 1
   ! Obstacle circulaire cylindrique défini par son centre (xc, yc) et son rayon R
   integer, parameter, public :: OBS_CYLINDER = 2
+  ! Lit ondulé sinusoïdal analytique (ROUGH_BED_SINUS)
+  integer, parameter, public :: OBS_SINUS    = 3
 
   ! --- 11. Lois d'État Thermodynamiques (EOS - Fluids 2024) ---
   integer, parameter, public :: EOS_INCOMPRESSIBLE = 0

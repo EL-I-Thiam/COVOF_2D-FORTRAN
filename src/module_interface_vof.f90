@@ -2,7 +2,7 @@
 module module_interface_vof
   use module_precision, only: dp
   use module_constants
-  use module_mesh, only: mesh_2d_t, x_center, y_center, x_face, y_face, is_in_obstacle
+  use module_mesh, only: mesh_2d_t, x_center, y_center, x_face, y_face, is_in_obstacle, rough_sinus_bed_y
   use module_fields, only: flow_fields_t
   use module_config, only: config_t
   use module_mpi_comm, only: exchange_halos_scalar, apply_vof_bc, sync_u, sync_v, sync_cell_scalar, apply_velocity_bc
@@ -343,7 +343,9 @@ contains
                do ko = 1, size(cfg%obstacles)
                   if (is_in_obstacle(x, y, cfg%obstacles(ko)%obs_type, cfg%obstacles(ko)%x0, &
                                      cfg%obstacles(ko)%y0, cfg%obstacles(ko)%x1, cfg%obstacles(ko)%y1, &
-                                     cfg%obstacles(ko)%xc, cfg%obstacles(ko)%yc, cfg%obstacles(ko)%radius)) then
+                                     cfg%obstacles(ko)%xc, cfg%obstacles(ko)%yc, cfg%obstacles(ko)%radius, &
+                                     cfg%obstacles(ko)%amplitude, cfg%obstacles(ko)%wavelength, &
+                                     cfg%obstacles(ko)%phase)) then
                      fields%solid_mask(i, j) = 1
                      exit
                   end if
@@ -1989,6 +1991,13 @@ contains
                       if (cfg%obstacles(ko)%obs_type == OBS_CYLINDER) then
                          dist = hypot(xc - cfg%obstacles(ko)%xc, yc - cfg%obstacles(ko)%yc) - cfg%obstacles(ko)%radius
                          if (dist > 0.0_dp) d_wall = min(d_wall, dist)
+                      else if (cfg%obstacles(ko)%obs_type == OBS_SINUS) then
+                         if (xc >= cfg%obstacles(ko)%x0 - 1.0e-9_dp .and. xc <= cfg%obstacles(ko)%x1 + 1.0e-9_dp) then
+                            dist = yc - rough_sinus_bed_y(xc, cfg%obstacles(ko)%x0, cfg%obstacles(ko)%y0, &
+                                                          cfg%obstacles(ko)%amplitude, cfg%obstacles(ko)%wavelength, &
+                                                          cfg%obstacles(ko)%phase)
+                            if (dist > 0.0_dp) d_wall = min(d_wall, dist)
+                         end if
                       else if (cfg%obstacles(ko)%obs_type == OBS_BOX) then
                          dx_o = max(cfg%obstacles(ko)%x0 - xc, 0.0_dp, xc - cfg%obstacles(ko)%x1)
                          dy_o = max(cfg%obstacles(ko)%y0 - yc, 0.0_dp, yc - cfg%obstacles(ko)%y1)

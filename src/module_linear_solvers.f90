@@ -14,7 +14,8 @@ module module_linear_solvers
   use module_mesh, only: mesh_2d_t
   use module_fields, only: flow_fields_t
   use module_mpi_comm, only: global_dot_product, global_norm2, global_sum, sync_cell_scalar, sync_u, sync_v
-  use module_navier_stokes, only: navier_stokes_t, is_u_face_in_obstacle, is_v_face_in_obstacle
+  use module_navier_stokes, only: navier_stokes_t, is_u_face_in_obstacle, is_v_face_in_obstacle, &
+                                  get_u_obstacle_perm, get_v_obstacle_perm
   use, intrinsic :: ieee_arithmetic, only: ieee_is_nan, ieee_is_finite
   implicit none
   private
@@ -204,7 +205,7 @@ contains
             dof = (j - 1) * u_nx + i
             is_wall = (i == 1 .and. mesh%is_boundary_left) .or. &
                       (i == u_nx .and. mesh%is_boundary_right) .or. &
-                      (is_u_face_in_obstacle(mesh, cfg, i, j) .and. cfg%obs_perm <= 1.0e-12_dp)
+                      (is_u_face_in_obstacle(mesh, cfg, i, j) .and. get_u_obstacle_perm(mesh, cfg, i, j) <= 1.0e-12_dp)
             if (is_wall) then
               rhs_u(dof) = src(dof)
             else
@@ -231,7 +232,7 @@ contains
                        (cfg%bc_bottom%btype == BC_DIRICHLET .or. cfg%bc_bottom%btype == BC_FREESLIP)) .or. &
                       (j == v_ny .and. mesh%is_boundary_top .and. &
                        (cfg%bc_top%btype == BC_DIRICHLET .or. cfg%bc_top%btype == BC_FREESLIP)) .or. &
-                      (is_v_face_in_obstacle(mesh, cfg, i, j) .and. cfg%obs_perm <= 1.0e-12_dp)
+                      (is_v_face_in_obstacle(mesh, cfg, i, j) .and. get_v_obstacle_perm(mesh, cfg, i, j) <= 1.0e-12_dp)
             if (is_wall) then
               rhs_v(dof) = src(nu + dof)
             else
