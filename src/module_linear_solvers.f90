@@ -1237,7 +1237,8 @@ contains
     ! Le cache n'est autorisé QUE pour un système stationnaire/linéaire à matrice strictement constante
     can_use_cache = (.not. cfg%enable_two_phase) .and. (.not. cfg%enable_convection) .and. &
                     (.not. cfg%compressible) .and. (.not. cfg%enable_energy) .and. &
-                    (cfg%viscosity_model == VISC_CONSTANT)
+                    (cfg%viscosity_model == VISC_CONSTANT) .and. &
+                    ((.not. cfg%biofilm%enabled) .or. (trim(cfg%biofilm%rheology_model) == "NONE"))
 
     if (.not. can_use_cache .or. .not. is_factored .or. cached_n /= n .or. abs(cached_dt - dt) > 1.0e-14_dp) then
        if (allocated(A_cached)) deallocate(A_cached)

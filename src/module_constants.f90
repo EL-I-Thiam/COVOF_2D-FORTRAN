@@ -86,9 +86,13 @@ module module_constants
 
   ! --- 8. Modèles de Viscosité Dynamique du Fluide ---
   ! Fluide newtonien homogène à viscosité dynamique constante mu = mu0
-  integer, parameter, public :: VISC_CONSTANT    = 1
+  integer, parameter, public :: VISC_CONSTANT         = 1
   ! Fluide à viscosité variable spatiale exponentielle mu(y) = mu0 * exp(a * (y-e)^2 / e^2)
-  integer, parameter, public :: VISC_EXPONENTIAL = 2
+  integer, parameter, public :: VISC_EXPONENTIAL      = 2
+  ! Rhéologie viscoplastique Herschel-Bulkley régularisée Papanastasiou (Palier B3)
+  integer, parameter, public :: VISC_HERSCHEL_BULKLEY = 3
+  ! Rhéologie Carreau-Yasuda (Palier B3)
+  integer, parameter, public :: VISC_CARREAU_YASUDA   = 4
 
   ! --- 9. Types de Configurations Initiales et Cas de Vérification ---
   ! Écoulement monophasique uniforme avec fluide au repos (u=0, v=0, C=1)

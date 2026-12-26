@@ -890,9 +890,14 @@ contains
           call apply_vof_bc(this%fields, this%mesh, this%config)
        end if
 
-       ! Étape 2.5 : Mise à jour LES mu_t et mu_eff = mu_lam + mu_t (Palier P4)
-       if (this%config%turbulence%enabled) then
-          call update_turbulence_viscosity(this%fields, this%mesh, this%config)
+       ! Étape 2.5 : Mise à jour LES mu_t et rhéologie non-newtonienne mu_eff (Palier P4 + Palier B3)
+       if (this%config%turbulence%enabled .or. &
+           this%config%viscosity_model == VISC_HERSCHEL_BULKLEY .or. &
+           this%config%viscosity_model == VISC_CARREAU_YASUDA .or. &
+           (this%config%biofilm%enabled .and. trim(this%config%biofilm%rheology_model) /= "NONE")) then
+          if (this%config%turbulence%enabled) then
+             call update_turbulence_viscosity(this%fields, this%mesh, this%config)
+          end if
           call update_physical_properties(this%fields, this%mesh, this%config, &
                skip_rho_update=((.not. this%config%enable_two_phase) .and. this%config%compressible))
        end if
@@ -1001,18 +1006,25 @@ contains
           end if
        end if
 
-       ! 7.10 Biofilm actif Palier B2 (consommation Monod, croissance/erosion, FCT 1/8 & preconditionneur)
+       ! 7.10 Biofilm actif Palier B2/B3 (Monod, croissance/erosion/sloughing von Mises, FCT 1/8 & preconditionneur)
        if (this%config%biofilm%enabled .and. &
-           (this%config%biofilm%reaction_enabled .or. this%config%biofilm%growth_enabled)) then
+           (this%config%biofilm%reaction_enabled .or. this%config%biofilm%growth_enabled .or. &
+            (this%config%biofilm%k_slough > 0.0_dp .and. this%config%biofilm%sigma_vm_crit > 0.0_dp))) then
           bio_accum_steps = bio_accum_steps + 1
           bio_accum_dt = bio_accum_dt + dt
-          if ((.not. this%config%biofilm%growth_enabled) .or. &
+          if (((.not. this%config%biofilm%growth_enabled) .and. &
+               (.not. (this%config%biofilm%k_slough > 0.0_dp .and. this%config%biofilm%sigma_vm_crit > 0.0_dp))) .or. &
               bio_accum_steps >= this%config%biofilm%update_interval) then
              dt_bio = bio_accum_dt * max(0.0_dp, this%config%biofilm%time_accel)
              call step_biofilm_growth(this%fields, this%mesh, this%config, dt_bio, bio_changed)
              if (bio_changed) then
                 if (this%config%turbulence%enabled) then
                    call update_turbulence_viscosity(this%fields, this%mesh, this%config)
+                end if
+                if (this%config%turbulence%enabled .or. &
+                    this%config%viscosity_model == VISC_HERSCHEL_BULKLEY .or. &
+                    this%config%viscosity_model == VISC_CARREAU_YASUDA .or. &
+                    trim(this%config%biofilm%rheology_model) /= "NONE") then
                    call update_physical_properties(this%fields, this%mesh, this%config, &
                         skip_rho_update=((.not. this%config%compressible) .and. (.not. this%config%enable_two_phase)))
                 end if
@@ -3983,7 +3995,7 @@ contains
     real(dp) :: g_biovol, g_mb, g_eps_sum, g_inv_k_max, g_ud_sum, g_cnt
     real(dp) :: eps_mean, k_eff_min, u_darcy_mean
     character(len=512) :: fn
-    character(len=64)  :: s1, s2, s3, s4, s5, s6, s7, s8, s9
+    character(len=64)  :: s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11
 
     if (.not. this%config%biofilm%enabled .or. .not. allocated(this%fields%B) .or. &
         .not. allocated(this%fields%eps_f)) return
@@ -4038,7 +4050,8 @@ contains
        if (io_stat == 0) then
           if (init_header) then
              write(u_csv, '(A)') "step,t,biovolume,mass_bio,eps_mean_bio,k_eff_min,u_darcy_mean," // &
-                                 "max_biomass_ratio,substrate_consumed_rate,detached_mass_step"
+                                 "max_biomass_ratio,substrate_consumed_rate,detached_mass_step," // &
+                                 "sloughed_mass_step,max_sigma_vm"
           end if
           write(s1, '(ES20.10E3)') t_cur
           write(s2, '(ES20.10E3)') g_biovol
@@ -4049,9 +4062,12 @@ contains
           write(s7, '(ES20.10E3)') max_b_ratio
           write(s8, '(ES20.10E3)') this%fields%biofilm_substrate_rate
           write(s9, '(ES20.10E3)') this%fields%biofilm_detached_mass
-          write(u_csv, '(I0,9(",",A))') step, trim(adjustl(s1)), trim(adjustl(s2)), &
+          write(s10, '(ES20.10E3)') this%fields%biofilm_sloughed_mass
+          write(s11, '(ES20.10E3)') this%fields%biofilm_max_sigma_vm
+          write(u_csv, '(I0,11(",",A))') step, trim(adjustl(s1)), trim(adjustl(s2)), &
                trim(adjustl(s3)), trim(adjustl(s4)), trim(adjustl(s5)), trim(adjustl(s6)), &
-               trim(adjustl(s7)), trim(adjustl(s8)), trim(adjustl(s9))
+               trim(adjustl(s7)), trim(adjustl(s8)), trim(adjustl(s9)), trim(adjustl(s10)), &
+               trim(adjustl(s11))
           close(u_csv)
        end if
     end if

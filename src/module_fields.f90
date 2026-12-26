@@ -103,6 +103,8 @@ module module_fields
      real(dp), allocatable :: inv_K(:, :)
      real(dp) :: biofilm_substrate_rate = 0.0_dp
      real(dp) :: biofilm_detached_mass  = 0.0_dp
+     real(dp) :: biofilm_sloughed_mass  = 0.0_dp
+     real(dp) :: biofilm_max_sigma_vm   = 0.0_dp
 
      ! --- Indicateurs et Diagnostics de Validation ---
      real(dp) :: mean_nusselt = 0.0_dp       ! Nombre de Nusselt moyen mesuré à la paroi chaude
@@ -286,6 +288,8 @@ contains
     fields%mean_nusselt = 0.0_dp
     fields%biofilm_substrate_rate = 0.0_dp
     fields%biofilm_detached_mass  = 0.0_dp
+    fields%biofilm_sloughed_mass  = 0.0_dp
+    fields%biofilm_max_sigma_vm   = 0.0_dp
 
     fields%chi_T        = 0.0_dp
     fields%p_old        = 0.0_dp

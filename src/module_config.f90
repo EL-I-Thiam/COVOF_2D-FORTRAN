@@ -8,7 +8,8 @@ module module_config
   private
 
   public :: bc_t, obstacle_t, scalar_source_t, scalar_transport_config_t, sediment_config_t, turbulence_config_t
-  public :: biofilm_config_t, kozeny_carman_inv_k, biofilm_les_factor, biofilm_diffusivity_factor, monod_consumption_coeff
+  public :: biofilm_config_t, kozeny_carman_inv_k, biofilm_les_factor, biofilm_diffusivity_factor, &
+            monod_consumption_coeff, eval_herschel_bulkley_mu, eval_carreau_yasuda_mu, eval_von_mises_stress_2d
   public :: vsm_config_t, scalar_rotation_config_t, config_t, load_config_from_json
 
   type :: bc_t
@@ -172,6 +173,21 @@ module module_config
      real(dp)          :: time_accel          = 1.0_dp
      integer           :: update_interval     = 1
      integer           :: fct_max_passes      = 256
+     ! Extensions Palier B3 : rhéologie EPS & sloughing cohésif von Mises
+     character(len=32) :: rheology_model      = "NONE"
+     real(dp)          :: eps_hb_K            = 1.0_dp
+     real(dp)          :: eps_hb_n            = 1.0_dp
+     real(dp)          :: eps_hb_tau_y        = 0.0_dp
+     real(dp)          :: eps_hb_m_reg        = 200.0_dp
+     real(dp)          :: eps_hb_gamma_min    = 1.0e-6_dp
+     real(dp)          :: eps_hb_mu_max       = 50.0_dp
+     real(dp)          :: eps_cy_mu0          = 10.0_dp
+     real(dp)          :: eps_cy_mu_inf       = 1.0e-3_dp
+     real(dp)          :: eps_cy_lambda       = 1.0_dp
+     real(dp)          :: eps_cy_n            = 0.5_dp
+     real(dp)          :: eps_cy_a            = 2.0_dp
+     real(dp)          :: sigma_vm_crit       = 0.0_dp
+     real(dp)          :: k_slough            = 0.0_dp
   end type biofilm_config_t
 
   type :: vsm_config_t
@@ -225,6 +241,9 @@ module module_config
      integer  :: viscosity_model = VISC_CONSTANT
      ! Déclaration de variable locale / paramètre de calcul
      real(dp) :: visc_mu0 = 1.0e-3_dp, visc_a = 2.0_dp, visc_e = 0.01_dp
+     real(dp) :: hb_K = 1.0e-3_dp, hb_n = 1.0_dp, hb_tau_y = 0.0_dp
+     real(dp) :: hb_m_reg = 200.0_dp, hb_gamma_min = 1.0e-6_dp, hb_mu_max = 100.0_dp
+     real(dp) :: cy_mu0 = 1.0_dp, cy_mu_inf = 1.0e-3_dp, cy_lambda = 1.0_dp, cy_n = 0.5_dp, cy_a = 2.0_dp
      ! Déclaration de variable locale / paramètre de calcul
      real(dp) :: sigma = 0.0_dp
      ! Déclaration de variable locale / paramètre de calcul
@@ -557,19 +576,28 @@ contains
     call json_get_string(buf, "physics.viscosity_model", str_val, "CONSTANT")
     ! Évaluation de la condition logique
     if (trim(str_val) == "EXPONENTIAL") then
-       ! Affectation et calcul numérique
        cfg%viscosity_model = VISC_EXPONENTIAL
-       ! Appel de sous-programme modulaire
        call json_get_real(buf, "physics.visc_mu0", cfg%visc_mu0, 1.0e-3_dp)
-       ! Appel de sous-programme modulaire
        call json_get_real(buf, "physics.visc_a", cfg%visc_a, 2.0_dp)
-       ! Appel de sous-programme modulaire
        call json_get_real(buf, "physics.visc_e", cfg%visc_e, 0.01_dp)
-    ! Branche par défaut si condition non satisfaite
+    else if (trim(str_val) == "HERSCHEL_BULKLEY") then
+       cfg%viscosity_model = VISC_HERSCHEL_BULKLEY
+    else if (trim(str_val) == "CARREAU_YASUDA") then
+       cfg%viscosity_model = VISC_CARREAU_YASUDA
     else
-       ! Affectation et calcul numérique
        cfg%viscosity_model = VISC_CONSTANT
     end if
+    call json_get_real(buf, "physics.hb_K",         cfg%hb_K,         1.0e-3_dp)
+    call json_get_real(buf, "physics.hb_n",         cfg%hb_n,         1.0_dp)
+    call json_get_real(buf, "physics.hb_tau_y",     cfg%hb_tau_y,     0.0_dp)
+    call json_get_real(buf, "physics.hb_m_reg",     cfg%hb_m_reg,     200.0_dp)
+    call json_get_real(buf, "physics.hb_gamma_min", cfg%hb_gamma_min, 1.0e-6_dp)
+    call json_get_real(buf, "physics.hb_mu_max",    cfg%hb_mu_max,    100.0_dp)
+    call json_get_real(buf, "physics.cy_mu0",       cfg%cy_mu0,       1.0_dp)
+    call json_get_real(buf, "physics.cy_mu_inf",    cfg%cy_mu_inf,    1.0e-3_dp)
+    call json_get_real(buf, "physics.cy_lambda",    cfg%cy_lambda,    1.0_dp)
+    call json_get_real(buf, "physics.cy_n",         cfg%cy_n,         0.5_dp)
+    call json_get_real(buf, "physics.cy_a",         cfg%cy_a,         2.0_dp)
 
     ! Appel de sous-programme modulaire
     call json_get_real(buf, "physics.fluid1.rho", cfg%rho1, 1.0_dp)
@@ -1289,6 +1317,20 @@ contains
      call json_get_int(buf,    "biofilm.fct_max_passes",      cfg%biofilm%fct_max_passes,      256)
      cfg%biofilm%update_interval = max(1, cfg%biofilm%update_interval)
      cfg%biofilm%fct_max_passes  = max(1, cfg%biofilm%fct_max_passes)
+     call json_get_string(buf, "biofilm.rheology_model",      cfg%biofilm%rheology_model,      "NONE")
+     call json_get_real(buf,   "biofilm.eps_hb_K",            cfg%biofilm%eps_hb_K,            1.0_dp)
+     call json_get_real(buf,   "biofilm.eps_hb_n",            cfg%biofilm%eps_hb_n,            1.0_dp)
+     call json_get_real(buf,   "biofilm.eps_hb_tau_y",        cfg%biofilm%eps_hb_tau_y,        0.0_dp)
+     call json_get_real(buf,   "biofilm.eps_hb_m_reg",        cfg%biofilm%eps_hb_m_reg,        200.0_dp)
+     call json_get_real(buf,   "biofilm.eps_hb_gamma_min",    cfg%biofilm%eps_hb_gamma_min,    1.0e-6_dp)
+     call json_get_real(buf,   "biofilm.eps_hb_mu_max",       cfg%biofilm%eps_hb_mu_max,       50.0_dp)
+     call json_get_real(buf,   "biofilm.eps_cy_mu0",          cfg%biofilm%eps_cy_mu0,          10.0_dp)
+     call json_get_real(buf,   "biofilm.eps_cy_mu_inf",       cfg%biofilm%eps_cy_mu_inf,       1.0e-3_dp)
+     call json_get_real(buf,   "biofilm.eps_cy_lambda",       cfg%biofilm%eps_cy_lambda,       1.0_dp)
+     call json_get_real(buf,   "biofilm.eps_cy_n",            cfg%biofilm%eps_cy_n,            0.5_dp)
+     call json_get_real(buf,   "biofilm.eps_cy_a",            cfg%biofilm%eps_cy_a,            2.0_dp)
+     call json_get_real(buf,   "biofilm.sigma_vm_crit",       cfg%biofilm%sigma_vm_crit,       0.0_dp)
+     call json_get_real(buf,   "biofilm.k_slough",            cfg%biofilm%k_slough,            0.0_dp)
    end subroutine load_config_from_json
 
    pure real(dp) function kozeny_carman_inv_k(b_val, eps_f, cfg)
@@ -1366,5 +1408,53 @@ contains
      denom = cfg%Ks + max(0.0_dp, phi_val)
      monod_consumption_coeff = merge(mu_b / denom, 0.0_dp, denom > 1.0e-30_dp)
    end function monod_consumption_coeff
+
+   pure real(dp) function eval_herschel_bulkley_mu(gamma_dot, k_cons, n_idx, tau_y, m_reg, gamma_min, mu_max)
+     real(dp), intent(in) :: gamma_dot, k_cons, n_idx, tau_y, m_reg, gamma_min, mu_max
+     real(dp) :: gd, gd_eff, visc_pl, visc_yield, m, mg, reg_factor, cap
+
+     gd = max(0.0_dp, gamma_dot)
+     gd_eff = max(gd, max(1.0e-12_dp, gamma_min))
+     visc_pl = max(0.0_dp, k_cons) * (gd_eff ** (n_idx - 1.0_dp))
+     visc_yield = 0.0_dp
+     if (tau_y > 0.0_dp) then
+        m = max(0.0_dp, m_reg)
+        mg = m * gd
+        if (mg < 1.0e-6_dp) then
+           reg_factor = m * (1.0_dp - 0.5_dp * mg)
+        else
+           reg_factor = (1.0_dp - exp(-mg)) / gd
+        end if
+        visc_yield = tau_y * reg_factor
+     end if
+     cap = merge(mu_max, 1.0e12_dp, mu_max > 0.0_dp)
+     eval_herschel_bulkley_mu = min(cap, visc_pl + visc_yield)
+   end function eval_herschel_bulkley_mu
+
+   pure real(dp) function eval_carreau_yasuda_mu(gamma_dot, mu0, mu_inf, lambda, n_idx, a_exp)
+     real(dp), intent(in) :: gamma_dot, mu0, mu_inf, lambda, n_idx, a_exp
+     real(dp) :: gd, a, lg, base
+
+     gd = max(0.0_dp, gamma_dot)
+     a = max(1.0e-6_dp, a_exp)
+     lg = max(0.0_dp, lambda) * gd
+     base = 1.0_dp + (lg ** a)
+     eval_carreau_yasuda_mu = mu_inf + (mu0 - mu_inf) * (base ** ((n_idx - 1.0_dp) / a))
+   end function eval_carreau_yasuda_mu
+
+   pure real(dp) function eval_von_mises_stress_2d(mu_eff, g11, g22, g12, g21)
+     real(dp), intent(in) :: mu_eff, g11, g22, g12, g21
+     real(dp) :: mu, tau11, tau22, tau12, tr_third, d11, d22, d33
+
+     mu = max(0.0_dp, mu_eff)
+     tau11 = 2.0_dp * mu * g11
+     tau22 = 2.0_dp * mu * g22
+     tau12 = mu * (g12 + g21)
+     tr_third = (tau11 + tau22) / 3.0_dp
+     d11 = tau11 - tr_third
+     d22 = tau22 - tr_third
+     d33 = -tr_third
+     eval_von_mises_stress_2d = sqrt(1.5_dp * (d11 * d11 + d22 * d22 + d33 * d33 + 2.0_dp * tau12 * tau12))
+   end function eval_von_mises_stress_2d
 
 end module module_config

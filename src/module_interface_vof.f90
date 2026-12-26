@@ -5,7 +5,8 @@ module module_interface_vof
   use module_mesh, only: mesh_2d_t, x_center, y_center, x_face, y_face, is_in_obstacle, &
                          rough_sinus_bed_y, point_obstacle_distance, nikuradse_log_coeff
   use module_fields, only: flow_fields_t
-  use module_config, only: config_t, kozeny_carman_inv_k, biofilm_les_factor, monod_consumption_coeff
+  use module_config, only: config_t, kozeny_carman_inv_k, biofilm_les_factor, monod_consumption_coeff, &
+                         eval_herschel_bulkley_mu, eval_carreau_yasuda_mu, eval_von_mises_stress_2d
   use module_mpi_comm, only: exchange_halos_scalar, apply_vof_bc, sync_u, sync_v, &
                              sync_cell_scalar, apply_velocity_bc, accumulate_cell_halo, global_sum, global_max
   use module_eos, only: eos_compute_chi_T, eos_compute_density
@@ -509,8 +510,8 @@ contains
     integer :: i, j, nx, ny
     ! Déclaration de variable locale / paramètre de calcul
     real(dp) :: c, y, z, mu_val, m_sw, m_se, m_nw, m_ne, chi1, chi2, rho1, rho2, c_node, denom
-    real(dp) :: beta_s_eff, s_loc, rho1_eff, mu1_eff, kd_exp, kd_fac
-    logical :: skip_rho, use_sed_rho, use_sed_visc
+    real(dp) :: beta_s_eff, s_loc, rho1_eff, mu1_eff, kd_exp, kd_fac, dx, dy, b_max_ref
+    logical :: skip_rho, use_sed_rho, use_sed_visc, has_phys_rheo, has_bio_rheo
 
     skip_rho = .false.
     if (present(skip_rho_update)) skip_rho = skip_rho_update
@@ -518,6 +519,8 @@ contains
                   (trim(cfg%sediment%buoyancy_mode) == "FULL_DENSITY") .and. allocated(fields%S)
     use_sed_visc = cfg%sediment%enabled .and. &
                    (trim(cfg%sediment%viscosity_model) == "KRIEGER_DOUGHERTY") .and. allocated(fields%S)
+    has_phys_rheo = (cfg%viscosity_model == VISC_HERSCHEL_BULKLEY .or. cfg%viscosity_model == VISC_CARREAU_YASUDA)
+    has_bio_rheo  = (cfg%biofilm%enabled .and. trim(cfg%biofilm%rheology_model) /= "NONE" .and. allocated(fields%B))
     beta_s_eff = cfg%sediment%beta_s
     if (beta_s_eff < 0.0_dp) beta_s_eff = (cfg%sediment%rho_s - cfg%rho1) / max(1.0e-12_dp, cfg%rho1)
     kd_exp = -2.5_dp * max(0.1_dp, cfg%sediment%S_max)
@@ -526,6 +529,15 @@ contains
     nx = mesh%nx_local
     ! Affectation et calcul numérique
     ny = mesh%ny_local
+    dx = mesh%dx
+    dy = mesh%dy
+    b_max_ref = max(1.0e-12_dp, cfg%biofilm%rho_bio * max(0.0_dp, 1.0_dp - cfg%biofilm%eps_min))
+    if (has_phys_rheo .or. has_bio_rheo) then
+       call sync_u(mesh, fields%u)
+       call sync_v(mesh, fields%v)
+       call apply_velocity_bc(fields, mesh, cfg, .false.)
+       if (has_bio_rheo) call sync_cell_scalar(mesh, fields%B)
+    end if
 
     ! Évaluation de la condition logique
     if (.not. cfg%enable_two_phase) then
@@ -616,6 +628,24 @@ contains
              mu_val = cfg%visc_mu0 * exp(cfg%visc_a * (z / cfg%visc_e)**2)
              fields%mu_node(:, j) = mu_val
           end do
+       else if (has_phys_rheo .or. has_bio_rheo) then
+          do j = 1, ny
+             do i = 1, nx
+                fields%mu(i, j) = eval_fluid_rheo_f90(i, j, cfg%mu1)
+             end do
+          end do
+          call exchange_halos_scalar(fields%mu, mesh)
+          if (mesh%is_boundary_left)   fields%mu(0, :)    = fields%mu(1, :)
+          if (mesh%is_boundary_right)  fields%mu(nx+1, :) = fields%mu(nx, :)
+          if (mesh%is_boundary_bottom) fields%mu(:, 0)    = fields%mu(:, 1)
+          if (mesh%is_boundary_top)    fields%mu(:, ny+1) = fields%mu(:, ny)
+          do j = 1, ny + 1
+             do i = 1, nx + 1
+                m_sw = fields%mu(i-1, j-1); m_se = fields%mu(i, j-1)
+                m_nw = fields%mu(i-1, j);   m_ne = fields%mu(i, j)
+                fields%mu_node(i, j) = 4.0_dp / (1.0_dp / m_sw + 1.0_dp / m_se + 1.0_dp / m_nw + 1.0_dp / m_ne)
+             end do
+          end do
        else
           fields%mu = cfg%mu1
           fields%mu_node = cfg%mu1
@@ -705,11 +735,15 @@ contains
              chi2 = eos_compute_chi_T(cfg%eos2_type, cfg%chi_T2, fields%p(i, j), rho2, cfg%p_inf2, cfg%b_nasg2)
              fields%chi_T(i, j) = c * chi1 + (1.0_dp - c) * chi2
           end if
-          mu1_eff = cfg%mu1
+          if (has_phys_rheo .or. has_bio_rheo) then
+             mu1_eff = eval_fluid_rheo_f90(i, j, cfg%mu1)
+          else
+             mu1_eff = cfg%mu1
+          end if
           if (use_sed_visc) then
              s_loc = max(0.0_dp, min(0.95_dp * cfg%sediment%S_max, fields%S(i, j)))
              kd_fac = max(0.05_dp, 1.0_dp - s_loc / max(1.0e-12_dp, cfg%sediment%S_max))**kd_exp
-             mu1_eff = cfg%mu1 * kd_fac
+             mu1_eff = mu1_eff * kd_fac
           end if
           fields%mu(i, j)  = c * mu1_eff  + (1.0_dp - c) * cfg%mu2
           if (cfg%turbulence%enabled .and. allocated(fields%mu_t)) then
@@ -771,7 +805,8 @@ contains
     do j = 1, ny + 1
        ! Boucle spatiale selon l'axe horizontal X (accès contigu colonne-major)
        do i = 1, nx + 1
-          if (cfg%enable_svof_smoothing .and. allocated(fields%C_s)) then
+          if (cfg%enable_svof_smoothing .and. allocated(fields%C_s) .and. &
+              (.not. has_phys_rheo) .and. (.not. has_bio_rheo) .and. (.not. use_sed_visc)) then
              c_node = 0.25_dp * (fields%C_s(i-1, j-1) + fields%C_s(i, j-1) + fields%C_s(i-1, j) + fields%C_s(i, j))
              c_node = max(0.0_dp, min(1.0_dp, c_node))
              denom = cfg%mu2 * c_node + cfg%mu1 * (1.0_dp - c_node)
@@ -797,6 +832,43 @@ contains
           end if
        end do
     end do
+  contains
+    real(dp) function eval_fluid_rheo_f90(ic, jc, base_mu)
+      integer,  intent(in) :: ic, jc
+      real(dp), intent(in) :: base_mu
+      integer  :: ii, jj
+      real(dp) :: g11, g22, g12, g21, s_ij_sq, s_mag, b_v, omega_b, mu_eps
+
+      ii = max(1, min(nx, ic))
+      jj = max(1, min(ny, jc))
+      s_mag = 0.0_dp
+      if (has_phys_rheo .or. has_bio_rheo) then
+         call compute_cell_vel_grad(mesh, fields, ii, jj, dx, dy, g11, g22, g12, g21, s_ij_sq, s_mag)
+      end if
+      eval_fluid_rheo_f90 = base_mu
+      if (cfg%viscosity_model == VISC_HERSCHEL_BULKLEY) then
+         eval_fluid_rheo_f90 = eval_herschel_bulkley_mu(s_mag, cfg%hb_K, cfg%hb_n, cfg%hb_tau_y, &
+                                                        cfg%hb_m_reg, cfg%hb_gamma_min, cfg%hb_mu_max)
+      else if (cfg%viscosity_model == VISC_CARREAU_YASUDA) then
+         eval_fluid_rheo_f90 = eval_carreau_yasuda_mu(s_mag, cfg%cy_mu0, cfg%cy_mu_inf, &
+                                                      cfg%cy_lambda, cfg%cy_n, cfg%cy_a)
+      end if
+      if (has_bio_rheo) then
+         b_v = fields%B(ii, jj)
+         if (b_v > 1.0e-15_dp) then
+            omega_b = max(0.0_dp, min(1.0_dp, b_v / b_max_ref))
+            mu_eps = eval_fluid_rheo_f90
+            if (trim(cfg%biofilm%rheology_model) == "HERSCHEL_BULKLEY") then
+               mu_eps = eval_herschel_bulkley_mu(s_mag, cfg%biofilm%eps_hb_K, cfg%biofilm%eps_hb_n, cfg%biofilm%eps_hb_tau_y, &
+                                                 cfg%biofilm%eps_hb_m_reg, cfg%biofilm%eps_hb_gamma_min, cfg%biofilm%eps_hb_mu_max)
+            else if (trim(cfg%biofilm%rheology_model) == "CARREAU_YASUDA") then
+               mu_eps = eval_carreau_yasuda_mu(s_mag, cfg%biofilm%eps_cy_mu0, cfg%biofilm%eps_cy_mu_inf, &
+                                               cfg%biofilm%eps_cy_lambda, cfg%biofilm%eps_cy_n, cfg%biofilm%eps_cy_a)
+            end if
+            eval_fluid_rheo_f90 = (1.0_dp - omega_b) * eval_fluid_rheo_f90 + omega_b * mu_eps
+         end if
+      end if
+    end function eval_fluid_rheo_f90
   end subroutine update_physical_properties
 
   ! [Procédure/Module] pure real
@@ -2207,15 +2279,17 @@ contains
 
     integer  :: i, j, nx, ny, di, dj, ni, nj, pass_id, n_passes, n_elig
     real(dp) :: dx, dy, dvol, loc_sub_rate, phi_pos, lam
-    real(dp) :: b_max, b_surf_thresh, c_log, loc_det_mass, b_old, uc, du, mu_tot, tau_w
+    real(dp) :: b_max, b_surf_thresh, c_log, loc_det_mass, loc_slough_mass, loc_max_sigma_vm
+    real(dp) :: b_old, uc, du, mu_tot, tau_w, sigma_vm, r_slough, r_tot
     real(dp) :: g11, g22, g12, g21, s_ij_sq, s_mag, g_monod, denom, shear_inh, g_net, r_det
     real(dp) :: exponent, b_new, dm, loc_excess, glob_excess, ex, cap_sum, cap, move_amt, share
-    logical  :: use_log_bottom, has_att, is_surface, has_anchor
+    logical  :: use_log_bottom, has_att, is_surface, has_anchor, slough_active
     real(dp), allocatable :: B_work(:, :), delta_recv(:, :)
 
     bio_changed = .false.
+    slough_active = (cfg%biofilm%k_slough > 0.0_dp .and. cfg%biofilm%sigma_vm_crit > 0.0_dp)
     if ((.not. cfg%biofilm%enabled) .or. (.not. allocated(fields%B))) return
-    if ((.not. cfg%biofilm%reaction_enabled) .and. (.not. cfg%biofilm%growth_enabled)) return
+    if ((.not. cfg%biofilm%reaction_enabled) .and. (.not. cfg%biofilm%growth_enabled) .and. (.not. slough_active)) return
 
     nx = mesh%nx_local
     ny = mesh%ny_local
@@ -2241,8 +2315,10 @@ contains
        fields%biofilm_substrate_rate = 0.0_dp
     end if
 
-    if ((.not. cfg%biofilm%growth_enabled) .or. dt_bio <= 0.0_dp) then
+    if ((.not. cfg%biofilm%growth_enabled .and. (.not. slough_active)) .or. dt_bio <= 0.0_dp) then
        fields%biofilm_detached_mass = 0.0_dp
+       fields%biofilm_sloughed_mass = 0.0_dp
+       fields%biofilm_max_sigma_vm  = 0.0_dp
        return
     end if
 
@@ -2262,6 +2338,8 @@ contains
     allocate(B_work(0:nx+1, 0:ny+1), delta_recv(0:nx+1, 0:ny+1))
     B_work = fields%B
     loc_det_mass = 0.0_dp
+    loc_slough_mass = 0.0_dp
+    loc_max_sigma_vm = 0.0_dp
 
     do j = 1, ny
        do i = 1, nx
@@ -2278,7 +2356,7 @@ contains
 
           b_old = max(0.0_dp, fields%B(i, j))
           has_att = .false.
-          if (cfg%biofilm%k_att > 0.0_dp .and. allocated(fields%S)) then
+          if (cfg%biofilm%growth_enabled .and. cfg%biofilm%k_att > 0.0_dp .and. allocated(fields%S)) then
              if (fields%S(i, j) > 1.0e-15_dp) has_att = .true.
           end if
           if (b_old <= 1.0e-15_dp .and. (.not. has_att)) cycle
@@ -2292,17 +2370,26 @@ contains
              tau_w = max(tau_w, fields%rho(i, j) * c_log * du * du)
           end if
 
-          g_monod = max(0.0_dp, cfg%biofilm%mu_max)
-          if (allocated(fields%phi) .and. cfg%biofilm%reaction_enabled) then
-             phi_pos = max(0.0_dp, fields%phi(i, j))
-             denom = cfg%biofilm%Ks + phi_pos
-             g_monod = merge(g_monod * phi_pos / denom, 0.0_dp, denom > 1.0e-30_dp)
+          sigma_vm = 0.0_dp
+          if (b_old > 1.0e-15_dp) then
+             sigma_vm = eval_von_mises_stress_2d(mu_tot, g11, g22, g12, g21)
+             loc_max_sigma_vm = max(loc_max_sigma_vm, sigma_vm)
           end if
-          shear_inh = merge(1.0_dp / (1.0_dp + tau_w / cfg%biofilm%tau_in), 1.0_dp, cfg%biofilm%tau_in > 0.0_dp)
-          g_net = (g_monod - max(0.0_dp, cfg%biofilm%kd)) * shear_inh
+
+          g_net = 0.0_dp
+          if (cfg%biofilm%growth_enabled) then
+             g_monod = max(0.0_dp, cfg%biofilm%mu_max)
+             if (allocated(fields%phi) .and. cfg%biofilm%reaction_enabled) then
+                phi_pos = max(0.0_dp, fields%phi(i, j))
+                denom = cfg%biofilm%Ks + phi_pos
+                g_monod = merge(g_monod * phi_pos / denom, 0.0_dp, denom > 1.0e-30_dp)
+             end if
+             shear_inh = merge(1.0_dp / (1.0_dp + tau_w / cfg%biofilm%tau_in), 1.0_dp, cfg%biofilm%tau_in > 0.0_dp)
+             g_net = (g_monod - max(0.0_dp, cfg%biofilm%kd)) * shear_inh
+          end if
 
           r_det = 0.0_dp
-          if (cfg%biofilm%k_det > 0.0_dp .and. cfg%biofilm%tau_ce_bio > 0.0_dp .and. &
+          if (cfg%biofilm%growth_enabled .and. cfg%biofilm%k_det > 0.0_dp .and. cfg%biofilm%tau_ce_bio > 0.0_dp .and. &
               tau_w > cfg%biofilm%tau_ce_bio .and. b_old > 1.0e-15_dp) then
              is_surface = .false.
              outer_surf: do dj = -1, 1
@@ -2319,7 +2406,13 @@ contains
              if (is_surface) r_det = cfg%biofilm%k_det * (tau_w / cfg%biofilm%tau_ce_bio - 1.0_dp)
           end if
 
-          exponent = max(-50.0_dp, min(50.0_dp, (g_net - r_det) * dt_bio))
+          r_slough = 0.0_dp
+          if (slough_active .and. sigma_vm > cfg%biofilm%sigma_vm_crit .and. b_old > 1.0e-15_dp) then
+             r_slough = cfg%biofilm%k_slough * (sigma_vm / cfg%biofilm%sigma_vm_crit - 1.0_dp)
+          end if
+          r_tot = r_det + r_slough
+
+          exponent = max(-50.0_dp, min(50.0_dp, (g_net - r_tot) * dt_bio))
           b_new = b_old * exp(exponent)
           if (has_att) then
              has_anchor = (j == 1 .and. mesh%is_boundary_bottom)
@@ -2343,9 +2436,12 @@ contains
           end if
           B_work(i, j) = max(0.0_dp, b_new)
 
-          if (r_det > 0.0_dp) then
-             dm = b_old * (1.0_dp - exp(-min(50.0_dp, r_det * dt_bio)))
+          if (r_tot > 0.0_dp) then
+             dm = b_old * (1.0_dp - exp(-min(50.0_dp, r_tot * dt_bio)))
              loc_det_mass = loc_det_mass + dm * dvol
+             if (r_slough > 0.0_dp) then
+                loc_slough_mass = loc_slough_mass + dm * (r_slough / r_tot) * dvol
+             end if
              if (cfg%biofilm%couple_detachment_to_sediment .and. cfg%sediment%enabled .and. allocated(fields%S)) then
                 fields%S(i, j) = max(0.0_dp, fields%S(i, j) + dm / max(1.0_dp, cfg%biofilm%rho_bio))
              end if
@@ -2425,6 +2521,8 @@ contains
     deallocate(B_work, delta_recv)
     call update_biofilm_porous_fields(fields, mesh, cfg)
     fields%biofilm_detached_mass = global_sum(mesh, loc_det_mass)
+    fields%biofilm_sloughed_mass = global_sum(mesh, loc_slough_mass)
+    fields%biofilm_max_sigma_vm  = global_max(mesh, loc_max_sigma_vm)
     if (cfg%biofilm%couple_detachment_to_sediment .and. cfg%sediment%enabled .and. allocated(fields%S)) then
        call sync_cell_scalar(mesh, fields%S)
     end if
