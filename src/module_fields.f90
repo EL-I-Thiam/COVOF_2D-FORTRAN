@@ -97,6 +97,11 @@ module module_fields
      real(dp), allocatable :: mu_t(:, :)
      real(dp), allocatable :: mu_t_node(:, :)
 
+     ! --- Champs optionnels biofilm poreux Darcy-Brinkman-Stokes (Palier B1) ---
+     real(dp), allocatable :: B(:, :)
+     real(dp), allocatable :: eps_f(:, :)
+     real(dp), allocatable :: inv_K(:, :)
+
      ! --- Indicateurs et Diagnostics de Validation ---
      real(dp) :: mean_nusselt = 0.0_dp       ! Nombre de Nusselt moyen mesuré à la paroi chaude
 
@@ -245,6 +250,9 @@ contains
     if (allocated(fields%obstacle_bed_mass)) deallocate(fields%obstacle_bed_mass)
     if (allocated(fields%mu_t))              deallocate(fields%mu_t)
     if (allocated(fields%mu_t_node))         deallocate(fields%mu_t_node)
+    if (allocated(fields%B))                 deallocate(fields%B)
+    if (allocated(fields%eps_f))             deallocate(fields%eps_f)
+    if (allocated(fields%inv_K))             deallocate(fields%inv_K)
 
     fields%nx = 0
     fields%ny = 0

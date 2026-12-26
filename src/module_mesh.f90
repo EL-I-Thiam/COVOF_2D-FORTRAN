@@ -20,7 +20,7 @@ module module_mesh
   ! Export explicite des types dérivés et fonctions publiques
   public :: mesh_2d_t, init_mesh, destroy_mesh
   public :: x_face, y_face, x_center, y_center, is_in_obstacle
-  public :: rough_sinus_bed_y, nikuradse_log_coeff
+  public :: rough_sinus_bed_y, nikuradse_log_coeff, point_obstacle_distance
 
   !-----------------------------------------------------------------------------
   ! Structure de données représentant le maillage 2D décomposé
@@ -268,5 +268,33 @@ contains
        end if
     end if
   end function is_in_obstacle
+
+  pure real(dp) function point_obstacle_distance(x, y, obs_type, x0, y0, x1, y1, xc, yc, r, amp, wavelen, phase)
+    real(dp), intent(in) :: x, y
+    integer,  intent(in) :: obs_type
+    real(dp), intent(in) :: x0, y0, x1, y1, xc, yc, r
+    real(dp), intent(in), optional :: amp, wavelen, phase
+    real(dp) :: amp_v, wavelen_v, phase_v, x_cl, dx_e, dy_e, dx_o, dy_o
+
+    if (obs_type == 2) then
+       point_obstacle_distance = hypot(x - xc, y - yc) - r
+    else if (obs_type == 3) then
+       amp_v     = 0.0_dp; if (present(amp))     amp_v     = amp
+       wavelen_v = 0.2_dp; if (present(wavelen)) wavelen_v = wavelen
+       phase_v   = 0.0_dp; if (present(phase))   phase_v   = phase
+       if (x < x0 - 1.0e-9_dp .or. x > x1 + 1.0e-9_dp) then
+          dx_e = max(x0 - x, x - x1)
+          x_cl = max(x0, min(x1, x))
+          dy_e = max(0.0_dp, y - rough_sinus_bed_y(x_cl, x0, y0, amp_v, wavelen_v, phase_v))
+          point_obstacle_distance = hypot(dx_e, dy_e)
+       else
+          point_obstacle_distance = y - rough_sinus_bed_y(x, x0, y0, amp_v, wavelen_v, phase_v)
+       end if
+    else
+       dx_o = max(x0 - x, 0.0_dp, x - x1)
+       dy_o = max(y0 - y, 0.0_dp, y - y1)
+       point_obstacle_distance = hypot(dx_o, dy_o)
+    end if
+  end function point_obstacle_distance
 
 end module module_mesh

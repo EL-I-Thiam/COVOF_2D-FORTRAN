@@ -8,6 +8,7 @@ module module_config
   private
 
   public :: bc_t, obstacle_t, scalar_source_t, scalar_transport_config_t, sediment_config_t, turbulence_config_t
+  public :: biofilm_config_t, kozeny_carman_inv_k, biofilm_les_factor, biofilm_diffusivity_factor
   public :: vsm_config_t, scalar_rotation_config_t, config_t, load_config_from_json
 
   type :: bc_t
@@ -133,6 +134,29 @@ module module_config
      real(dp) :: roughness_ks = 0.0_dp
      logical :: fix_thermal_boussinesq_sign = .false.
   end type turbulence_config_t
+
+  type :: biofilm_config_t
+     logical           :: enabled             = .false.
+     character(len=32) :: perm_model          = "KOZENY_CARMAN"
+     real(dp)          :: K0_bio              = 1.0e-6_dp
+     real(dp)          :: rho_bio             = 1040.0_dp
+     real(dp)          :: eps_min             = 0.10_dp
+     character(len=32) :: les_damping_mode    = "POROSITY_POWER"
+     real(dp)          :: les_damping_exp     = 2.0_dp
+     real(dp)          :: eps_turb_thresh     = 0.99_dp
+     character(len=32) :: diffusivity_model   = "MILLINGTON_QUIRK"
+     real(dp)          :: diffusivity_ratio   = 0.25_dp
+     logical           :: allow_scalar_inside = .true.
+     logical           :: write_diagnostics   = .true.
+     character(len=32) :: ic_type             = "ZERO"
+     real(dp)          :: ic_eps0             = 0.25_dp
+     real(dp)          :: ic_x0               = 0.0_dp, ic_y0 = 0.0_dp
+     real(dp)          :: ic_x1               = 1.0_dp, ic_y1 = 0.2_dp
+     real(dp)          :: ic_xc               = 0.5_dp, ic_yc = 0.0_dp
+     real(dp)          :: ic_radius           = 0.1_dp
+     real(dp)          :: ic_smooth_delta     = 0.02_dp
+     real(dp)          :: ic_layer_thickness  = 0.04_dp
+  end type biofilm_config_t
 
   type :: vsm_config_t
      logical           :: enabled             = .false.
@@ -315,6 +339,7 @@ module module_config
      type(scalar_transport_config_t):: scalar_transport
      type(sediment_config_t)        :: sediment
      type(turbulence_config_t)      :: turbulence
+     type(biofilm_config_t)         :: biofilm
   end type config_t
 
 contains
@@ -1204,8 +1229,91 @@ contains
     call json_get_real(buf,   "turbulence.channel_height",              cfg%turbulence%channel_height,              0.0_dp)
     call json_get_string(buf, "turbulence.wall_stress_model",           cfg%turbulence%wall_stress_model,           "VISCOUS")
     call json_get_real(buf,   "turbulence.bed_Cd",                      cfg%turbulence%bed_Cd,                      0.0025_dp)
-    call json_get_real(buf,   "turbulence.roughness_ks",                cfg%turbulence%roughness_ks,                0.0_dp)
-    call json_get_bool(buf,   "turbulence.fix_thermal_boussinesq_sign", cfg%turbulence%fix_thermal_boussinesq_sign, .false.)
-  end subroutine load_config_from_json
+     call json_get_real(buf,   "turbulence.roughness_ks",                cfg%turbulence%roughness_ks,                0.0_dp)
+     call json_get_bool(buf,   "turbulence.fix_thermal_boussinesq_sign", cfg%turbulence%fix_thermal_boussinesq_sign, .false.)
+
+     ! Paramètres du module biofilm poreux Darcy-Brinkman-Stokes (Palier B1)
+     call json_get_bool(buf,   "biofilm.enabled",             cfg%biofilm%enabled,             .false.)
+     call json_get_string(buf, "biofilm.perm_model",          cfg%biofilm%perm_model,          "KOZENY_CARMAN")
+     call json_get_real(buf,   "biofilm.K0_bio",              cfg%biofilm%K0_bio,              1.0e-6_dp)
+     call json_get_real(buf,   "biofilm.rho_bio",             cfg%biofilm%rho_bio,             1040.0_dp)
+     call json_get_real(buf,   "biofilm.eps_min",             cfg%biofilm%eps_min,             0.10_dp)
+     call json_get_string(buf, "biofilm.les_damping_mode",    cfg%biofilm%les_damping_mode,    "POROSITY_POWER")
+     call json_get_real(buf,   "biofilm.les_damping_exp",     cfg%biofilm%les_damping_exp,     2.0_dp)
+     call json_get_real(buf,   "biofilm.eps_turb_thresh",     cfg%biofilm%eps_turb_thresh,     0.99_dp)
+     call json_get_string(buf, "biofilm.diffusivity_model",   cfg%biofilm%diffusivity_model,   "MILLINGTON_QUIRK")
+     call json_get_real(buf,   "biofilm.diffusivity_ratio",   cfg%biofilm%diffusivity_ratio,   0.25_dp)
+     call json_get_bool(buf,   "biofilm.allow_scalar_inside", cfg%biofilm%allow_scalar_inside, .true.)
+     call json_get_bool(buf,   "biofilm.write_diagnostics",   cfg%biofilm%write_diagnostics,   .true.)
+     call json_get_string(buf, "biofilm.ic_type",             cfg%biofilm%ic_type,             "ZERO")
+     call json_get_real(buf,   "biofilm.ic_eps0",             cfg%biofilm%ic_eps0,             0.25_dp)
+     call json_get_real(buf,   "biofilm.ic_x0",               cfg%biofilm%ic_x0,               0.0_dp)
+     call json_get_real(buf,   "biofilm.ic_y0",               cfg%biofilm%ic_y0,               0.0_dp)
+     call json_get_real(buf,   "biofilm.ic_x1",               cfg%biofilm%ic_x1,               1.0_dp)
+     call json_get_real(buf,   "biofilm.ic_y1",               cfg%biofilm%ic_y1,               0.2_dp)
+     call json_get_real(buf,   "biofilm.ic_xc",               cfg%biofilm%ic_xc,               0.5_dp)
+     call json_get_real(buf,   "biofilm.ic_yc",               cfg%biofilm%ic_yc,               0.0_dp)
+     call json_get_real(buf,   "biofilm.ic_radius",           cfg%biofilm%ic_radius,           0.1_dp)
+     call json_get_real(buf,   "biofilm.ic_smooth_delta",     cfg%biofilm%ic_smooth_delta,     0.02_dp)
+     call json_get_real(buf,   "biofilm.ic_layer_thickness",  cfg%biofilm%ic_layer_thickness,  0.04_dp)
+   end subroutine load_config_from_json
+
+   pure real(dp) function kozeny_carman_inv_k(b_val, eps_f, cfg)
+     real(dp),               intent(in) :: b_val, eps_f
+     type(biofilm_config_t), intent(in) :: cfg
+     real(dp) :: k0, e_eff, phi_b
+
+     if ((.not. cfg%enabled) .or. b_val <= 1.0e-15_dp) then
+        kozeny_carman_inv_k = 0.0_dp
+        return
+     end if
+     k0 = max(1.0e-30_dp, cfg%K0_bio)
+     if (trim(cfg%perm_model) == "CONSTANT_POROUS") then
+        kozeny_carman_inv_k = 1.0_dp / k0
+        return
+     end if
+     e_eff = max(min(max(eps_f, cfg%eps_min), 1.0_dp), max(1.0e-6_dp, cfg%eps_min))
+     phi_b = max(0.0_dp, 1.0_dp - e_eff)
+     kozeny_carman_inv_k = (phi_b * phi_b) / (k0 * e_eff * e_eff * e_eff)
+   end function kozeny_carman_inv_k
+
+   pure real(dp) function biofilm_les_factor(eps_f, cfg)
+     real(dp),               intent(in) :: eps_f
+     type(biofilm_config_t), intent(in) :: cfg
+     real(dp) :: den, s
+
+     if ((.not. cfg%enabled) .or. eps_f >= 1.0_dp - 1.0e-12_dp) then
+        biofilm_les_factor = 1.0_dp
+        return
+     end if
+     if (trim(cfg%les_damping_mode) == "NONE") then
+        biofilm_les_factor = 1.0_dp
+        return
+     end if
+     if (trim(cfg%les_damping_mode) == "HARD_THRESHOLD") then
+        biofilm_les_factor = merge(0.0_dp, 1.0_dp, eps_f < cfg%eps_turb_thresh)
+        return
+     end if
+     den = max(1.0e-12_dp, 1.0_dp - cfg%eps_min)
+     s = min(1.0_dp, max(0.0_dp, (eps_f - cfg%eps_min) / den))
+     biofilm_les_factor = s ** max(0.0_dp, cfg%les_damping_exp)
+   end function biofilm_les_factor
+
+   pure real(dp) function biofilm_diffusivity_factor(b_val, eps_f, cfg)
+     real(dp),               intent(in) :: b_val, eps_f
+     type(biofilm_config_t), intent(in) :: cfg
+     real(dp) :: e_eff
+
+     if ((.not. cfg%enabled) .or. b_val <= 1.0e-15_dp) then
+        biofilm_diffusivity_factor = 1.0_dp
+        return
+     end if
+     if (trim(cfg%diffusivity_model) == "CONSTANT_RATIO") then
+        biofilm_diffusivity_factor = min(1.0_dp, max(0.0_dp, cfg%diffusivity_ratio))
+        return
+     end if
+     e_eff = min(1.0_dp, max(cfg%eps_min, eps_f))
+     biofilm_diffusivity_factor = e_eff ** (4.0_dp / 3.0_dp)
+   end function biofilm_diffusivity_factor
 
 end module module_config

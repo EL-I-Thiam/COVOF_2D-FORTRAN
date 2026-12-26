@@ -141,4 +141,13 @@ module module_constants
   integer, parameter, public :: CONV_LIN_AB2             = 2
   integer, parameter, public :: CONV_LIN_NEWTON          = 3
 
+  ! --- 14. Biofilm Poreux Darcy-Brinkman-Stokes (Palier B1) ---
+  integer, parameter, public :: BIO_PERM_KC              = 1
+  integer, parameter, public :: BIO_PERM_CONST           = 2
+  integer, parameter, public :: BIO_IC_ZERO              = 0
+  integer, parameter, public :: BIO_IC_BOX               = 1
+  integer, parameter, public :: BIO_IC_SMOOTH_BOX        = 2
+  integer, parameter, public :: BIO_IC_DISK              = 3
+  integer, parameter, public :: BIO_IC_CONFORMAL_BED     = 4
+
 end module module_constants

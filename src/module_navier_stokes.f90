@@ -23,6 +23,7 @@ module module_navier_stokes
   public :: navier_stokes_t
   public :: is_u_face_in_obstacle, is_v_face_in_obstacle
   public :: get_u_obstacle_perm, get_v_obstacle_perm
+  public :: get_cell_brinkman_inv_perm, get_u_brinkman_coeff, get_v_brinkman_coeff
 
   type :: navier_stokes_t
     ! Déclaration de variable locale / paramètre de calcul
@@ -162,6 +163,73 @@ contains
 
     call query_obstacle_at_point(cfg, x_center(mesh, i), y_face(mesh, j), in_obs, perm)
   end function get_v_obstacle_perm
+
+  pure real(dp) function get_cell_brinkman_inv_perm(mesh, cfg, fields, i, j)
+    type(mesh_2d_t),     intent(in) :: mesh
+    type(config_t),      intent(in) :: cfg
+    type(flow_fields_t), intent(in) :: fields
+    integer,             intent(in) :: i, j
+    real(dp) :: inv_k, perm_cell
+    logical  :: in_cell_obs
+
+    inv_k = 0.0_dp
+    if (cfg%obs_enabled .or. (allocated(cfg%obstacles) .and. size(cfg%obstacles) > 0)) then
+       call query_obstacle_at_point(cfg, x_center(mesh, i), y_center(mesh, j), in_cell_obs, perm_cell)
+       if (in_cell_obs .and. perm_cell > 1.0e-12_dp) inv_k = 1.0_dp / perm_cell
+    end if
+    if (cfg%biofilm%enabled .and. allocated(fields%inv_K)) then
+       inv_k = inv_k + fields%inv_K(i, j)
+    end if
+    get_cell_brinkman_inv_perm = inv_k
+  end function get_cell_brinkman_inv_perm
+
+  pure real(dp) function get_u_brinkman_coeff(mesh, cfg, fields, i, j, dvol)
+    type(mesh_2d_t),     intent(in) :: mesh
+    type(config_t),      intent(in) :: cfg
+    type(flow_fields_t), intent(in) :: fields
+    integer,             intent(in) :: i, j
+    real(dp),            intent(in) :: dvol
+    real(dp) :: inv_k, perm_obs, mu_lam
+
+    inv_k = 0.0_dp
+    if (is_u_face_in_obstacle(mesh, cfg, i, j)) then
+       perm_obs = get_u_obstacle_perm(mesh, cfg, i, j)
+       if (perm_obs > 1.0e-12_dp) inv_k = 1.0_dp / perm_obs
+    end if
+    if (cfg%biofilm%enabled .and. allocated(fields%inv_K)) then
+       inv_k = inv_k + 0.5_dp * (fields%inv_K(i - 1, j) + fields%inv_K(i, j))
+    end if
+    if (inv_k > 0.0_dp) then
+       mu_lam = 0.5_dp * (laminar_mu_cell(fields, i - 1, j) + laminar_mu_cell(fields, i, j))
+       get_u_brinkman_coeff = mu_lam * inv_k * dvol
+    else
+       get_u_brinkman_coeff = 0.0_dp
+    end if
+  end function get_u_brinkman_coeff
+
+  pure real(dp) function get_v_brinkman_coeff(mesh, cfg, fields, i, j, dvol)
+    type(mesh_2d_t),     intent(in) :: mesh
+    type(config_t),      intent(in) :: cfg
+    type(flow_fields_t), intent(in) :: fields
+    integer,             intent(in) :: i, j
+    real(dp),            intent(in) :: dvol
+    real(dp) :: inv_k, perm_obs, mu_lam
+
+    inv_k = 0.0_dp
+    if (is_v_face_in_obstacle(mesh, cfg, i, j)) then
+       perm_obs = get_v_obstacle_perm(mesh, cfg, i, j)
+       if (perm_obs > 1.0e-12_dp) inv_k = 1.0_dp / perm_obs
+    end if
+    if (cfg%biofilm%enabled .and. allocated(fields%inv_K)) then
+       inv_k = inv_k + 0.5_dp * (fields%inv_K(i, j - 1) + fields%inv_K(i, j))
+    end if
+    if (inv_k > 0.0_dp) then
+       mu_lam = 0.5_dp * (laminar_mu_cell(fields, i, j - 1) + laminar_mu_cell(fields, i, j))
+       get_v_brinkman_coeff = mu_lam * inv_k * dvol
+    else
+       get_v_brinkman_coeff = 0.0_dp
+    end if
+  end function get_v_brinkman_coeff
 
   pure logical function has_bottom_rough_log_wall(cfg)
     type(config_t), intent(in) :: cfg
@@ -702,14 +770,8 @@ contains
           val = val + grad_p
         end if
 
-        ! Traînée poreuse de Darcy-Brinkman pour obstacle perméable
-        if (is_u_face_in_obstacle(mesh, cfg, i, j)) then
-          perm_obs = get_u_obstacle_perm(mesh, cfg, i, j)
-          if (perm_obs > 1.0e-12_dp) then
-            val = val + (0.5_dp * (laminar_mu_cell(fields_old, i - 1, j) + &
-                                   laminar_mu_cell(fields_old, i, j)) / perm_obs) * dvol * tf%u(i, j)
-          end if
-        end if
+        ! Traînée poreuse de Darcy-Brinkman (obstacle perméable + biofilm Kozeny-Carman)
+        val = val + get_u_brinkman_coeff(mesh, cfg, fields_old, i, j, dvol) * tf%u(i, j)
 
         ! Affectation et calcul numérique
         y(dof) = val
@@ -861,14 +923,8 @@ contains
           val = val + grad_p
         end if
 
-        ! Traînée poreuse de Darcy-Brinkman pour obstacle perméable
-        if (in_obs) then
-          perm_obs = get_v_obstacle_perm(mesh, cfg, i, j)
-          if (perm_obs > 1.0e-12_dp) then
-            val = val + (0.5_dp * (laminar_mu_cell(fields_old, i, j - 1) + &
-                                   laminar_mu_cell(fields_old, i, j)) / perm_obs) * dvol * tf%v(i, j)
-          end if
-        end if
+        ! Traînée poreuse de Darcy-Brinkman (obstacle perméable + biofilm Kozeny-Carman)
+        val = val + get_v_brinkman_coeff(mesh, cfg, fields_old, i, j, dvol) * tf%v(i, j)
 
         ! Affectation et calcul numérique
         y(dof) = val
@@ -1440,14 +1496,13 @@ contains
         t_visc     = mu_M
         t_cap      = sigma_val / u0
         t_brinkman = 0.0_dp
-        if (cfg%obs_enabled .or. (allocated(cfg%obstacles) .and. size(cfg%obstacles) > 0)) then
-          xc = x_center(mesh, i)
-          yc = y_center(mesh, j)
-          call query_obstacle_at_point(cfg, xc, yc, in_cell_obs, perm_cell)
-          if (in_cell_obs .and. perm_cell > 1.0e-12_dp) then
-            t_brinkman = mu_M * (dvol / perm_cell)
+        block
+          real(dp) :: inv_k_cell
+          inv_k_cell = get_cell_brinkman_inv_perm(mesh, cfg, fields, i, j)
+          if (inv_k_cell > 0.0_dp) then
+            t_brinkman = laminar_mu_cell(fields, i, j) * dvol * inv_k_cell
           end if
-        end if
+        end block
 
         r_loc = cfg%k_aal * max(t_unsteady, t_inert, t_grav, t_press, t_visc, t_brinkman, t_cap)
         if (r_loc <= 1.0e-15_dp) r_loc = cfg%r_al
@@ -1673,14 +1728,7 @@ contains
           al_W = r_W * (dy / dx)
         end if
 
-        brink = 0.0_dp
-        if (is_u_face_in_obstacle(mesh, cfg, i, j)) then
-          perm_obs = get_u_obstacle_perm(mesh, cfg, i, j)
-          if (perm_obs > 1.0e-12_dp) then
-            mu_avg_obs = 0.5_dp * (laminar_mu_cell(fields, i - 1, j) + laminar_mu_cell(fields, i, j))
-            brink = (mu_avg_obs / perm_obs) * dvol
-          end if
-        end if
+        brink = get_u_brinkman_coeff(mesh, cfg, fields, i, j, dvol)
 
         newt = 0.0_dp
         if (use_conv .and. cfg%convective_linearization == CONV_LIN_NEWTON) then
@@ -1783,14 +1831,7 @@ contains
           al_S = r_S * (dx / dy)
         end if
 
-        brink = 0.0_dp
-        if (is_v_face_in_obstacle(mesh, cfg, i, j)) then
-          perm_obs = get_v_obstacle_perm(mesh, cfg, i, j)
-          if (perm_obs > 1.0e-12_dp) then
-            mu_avg_obs = 0.5_dp * (laminar_mu_cell(fields, i, j - 1) + laminar_mu_cell(fields, i, j))
-            brink = (mu_avg_obs / perm_obs) * dvol
-          end if
-        end if
+        brink = get_v_brinkman_coeff(mesh, cfg, fields, i, j, dvol)
 
         newt = 0.0_dp
         if (use_conv .and. cfg%convective_linearization == CONV_LIN_NEWTON) then

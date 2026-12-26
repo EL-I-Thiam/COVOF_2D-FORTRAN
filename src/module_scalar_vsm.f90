@@ -18,7 +18,9 @@ module module_scalar_vsm
   use module_precision, only: dp
   use module_constants
   use module_mesh,      only: mesh_2d_t, x_face, y_face, x_center, y_center, nikuradse_log_coeff
-  use module_config,    only: config_t, vsm_config_t, bc_t, scalar_transport_config_t, sediment_config_t, turbulence_config_t
+  use module_config,    only: config_t, vsm_config_t, bc_t, scalar_transport_config_t, &
+                              sediment_config_t, turbulence_config_t, &
+                              biofilm_config_t, biofilm_diffusivity_factor
   use module_fields,    only: flow_fields_t
   use module_mpi_comm,  only: exchange_halos_scalar, accumulate_cell_halo, &
                               global_max, global_sum, global_dot_product, global_norm2
@@ -2785,27 +2787,35 @@ contains
     if (mesh%is_boundary_right .and. mesh%is_boundary_top)    phi(nx+1, ny+1) = 0.5_dp * (phi(nx, ny+1) + phi(nx+1, ny))
   end subroutine vsm_apply_scalar_bc_cfg
 
-  subroutine vsm_compute_active_mask(mesh, fields, s_cfg, enable_two_phase, active_mask)
+  subroutine vsm_compute_active_mask(mesh, fields, s_cfg, enable_two_phase, active_mask, bio_cfg)
     type(mesh_2d_t),                 intent(in)  :: mesh
     type(flow_fields_t),             intent(in)  :: fields
     type(scalar_transport_config_t), intent(in)  :: s_cfg
     logical,                         intent(in)  :: enable_two_phase
     integer,                         intent(out) :: active_mask(0:mesh%nx_local+1, 0:mesh%ny_local+1)
+    type(biofilm_config_t), optional, intent(in) :: bio_cfg
 
     integer  :: nx, ny, i, j
-    logical  :: ok
+    logical  :: ok, exclude_biofilm
     real(dp), allocatable :: mask_d(:, :)
 
     nx = mesh%nx_local
     ny = mesh%ny_local
     allocate(mask_d(0:nx+1, 0:ny+1))
     mask_d = 1.0_dp
+    exclude_biofilm = .false.
+    if (present(bio_cfg)) then
+       exclude_biofilm = (bio_cfg%enabled .and. (.not. bio_cfg%allow_scalar_inside) .and. allocated(fields%B))
+    end if
 
     do j = 0, ny + 1
        do i = 0, nx + 1
           ok = .true.
           if (s_cfg%mask_obstacles .and. allocated(fields%solid_mask)) then
              if (fields%solid_mask(i, j) /= 0) ok = .false.
+          end if
+          if (ok .and. exclude_biofilm) then
+             if (fields%B(i, j) > 1.0e-6_dp) ok = .false.
           end if
           if (ok .and. enable_two_phase .and. s_cfg%phase_confined) then
              if (fields%C(i, j) < s_cfg%water_threshold) ok = .false.
@@ -2823,27 +2833,44 @@ contains
     deallocate(mask_d)
   end subroutine vsm_compute_active_mask
 
-  subroutine vsm_build_effective_diffusivity(mesh, gamma_mol, sc_t, fields, gamma_eff)
-    type(mesh_2d_t),     intent(in)  :: mesh
-    real(dp),            intent(in)  :: gamma_mol, sc_t
-    type(flow_fields_t), intent(in)  :: fields
-    real(dp),            intent(out) :: gamma_eff(0:mesh%nx_local+1, 0:mesh%ny_local+1)
+  subroutine vsm_build_effective_diffusivity(mesh, gamma_mol, sc_t, fields, gamma_eff, use_turb_in, bio_cfg)
+    type(mesh_2d_t),                  intent(in)  :: mesh
+    real(dp),                         intent(in)  :: gamma_mol, sc_t
+    type(flow_fields_t),              intent(in)  :: fields
+    real(dp),                         intent(out) :: gamma_eff(0:mesh%nx_local+1, 0:mesh%ny_local+1)
+    logical,                optional, intent(in)  :: use_turb_in
+    type(biofilm_config_t), optional, intent(in)  :: bio_cfg
 
     integer  :: nx, ny, i, j
-    real(dp) :: g_base, inv_sct, rho_c, mt_c
+    real(dp) :: g_base, g_mol_loc, g_turb_loc, inv_sct, rho_c, mt_c
+    logical  :: turb_on, bio_on
 
     nx = mesh%nx_local
     ny = mesh%ny_local
     g_base = max(0.0_dp, gamma_mol)
     inv_sct = 1.0_dp / max(1.0e-6_dp, sc_t)
+    turb_on = allocated(fields%mu_t)
+    if (present(use_turb_in)) turb_on = (use_turb_in .and. allocated(fields%mu_t))
+    bio_on = .false.
+    if (present(bio_cfg)) then
+       bio_on = (bio_cfg%enabled .and. allocated(fields%B) .and. allocated(fields%eps_f))
+    end if
     gamma_eff = g_base
 
-    if (allocated(fields%mu_t)) then
+    if (turb_on .or. bio_on) then
        do j = 0, ny + 1
           do i = 0, nx + 1
-             rho_c = merge(max(1.0e-12_dp, fields%rho(i, j)), 1.0_dp, allocated(fields%rho))
-             mt_c  = max(0.0_dp, fields%mu_t(i, j))
-             gamma_eff(i, j) = g_base + mt_c * inv_sct / rho_c
+             g_mol_loc = g_base
+             if (bio_on) then
+                g_mol_loc = g_mol_loc * biofilm_diffusivity_factor(fields%B(i, j), fields%eps_f(i, j), bio_cfg)
+             end if
+             g_turb_loc = 0.0_dp
+             if (turb_on) then
+                rho_c = merge(max(1.0e-12_dp, fields%rho(i, j)), 1.0_dp, allocated(fields%rho))
+                mt_c  = max(0.0_dp, fields%mu_t(i, j))
+                g_turb_loc = mt_c * inv_sct / rho_c
+             end if
+             gamma_eff(i, j) = g_mol_loc + g_turb_loc
           end do
        end do
     end if
@@ -3394,7 +3421,8 @@ contains
     real(dp) :: sx, sy, x_new, y_new, ph_new, cx, cy, best_dist, ox, oy, ov, theta_val
     real(dp) :: xmin_p, xmax_p, ymin_p, ymax_p, cell_area, d_below, u_in, v_in, h_in, w_row, h_row, phi_b
     logical  :: computed_bounds, any_act, pure_air, in_solid, found_fluid, track_bottom_out, moved_halo
-    logical  :: is_top_clear_cell, use_turb_g, is_open_dir
+    real(dp) :: sc_t_loc
+    logical  :: is_top_clear_cell, use_turb_g, use_bio_g, is_open_dir
     integer(8) :: ops
 
     integer,  allocatable :: active_mask(:, :), cons_mask(:, :), cell_head(:, :), next_in_cell(:), q_idx(:, :), q_cnt(:)
@@ -3404,19 +3432,24 @@ contains
     nx = mesh%nx_local
     ny = mesh%ny_local
     allocate(active_mask(0:nx+1, 0:ny+1))
-    call vsm_compute_active_mask(mesh, fields_np1, s_cfg, cfg%enable_two_phase, active_mask)
+    call vsm_compute_active_mask(mesh, fields_np1, s_cfg, cfg%enable_two_phase, active_mask, cfg%biofilm)
 
     use_turb_g = .false.
+    sc_t_loc = 0.7_dp
     if (present(turb_cfg)) then
        if (turb_cfg%enabled .and. allocated(fields_np1%mu_t)) then
           use_turb_g = .true.
-          allocate(gamma_eff(0:nx+1, 0:ny+1))
-          call vsm_build_effective_diffusivity(mesh, s_cfg%diffusivity, turb_cfg%Sc_t_phi, fields_np1, gamma_eff)
+          sc_t_loc = turb_cfg%Sc_t_phi
        end if
+    end if
+    use_bio_g = (cfg%biofilm%enabled .and. allocated(fields_np1%B) .and. allocated(fields_np1%eps_f))
+    if (use_turb_g .or. use_bio_g) then
+       allocate(gamma_eff(0:nx+1, 0:ny+1))
+       call vsm_build_effective_diffusivity(mesh, s_cfg%diffusivity, sc_t_loc, fields_np1, gamma_eff, use_turb_g, cfg%biofilm)
     end if
 
     if (trim(s_cfg%scheme) == "EULERIAN_TVD" .or. trim(s_cfg%scheme) == "EULERIAN_UPWIND") then
-       if (use_turb_g) then
+       if (use_turb_g .or. use_bio_g) then
           call vsm_solve_eulerian_ade_coupled(mesh, cfg, s_cfg, fields_np1, active_mask, &
                                               t_n + 0.5_dp * dt, dt, s_cfg%scheme, phi, gamma_eff)
           deallocate(gamma_eff)
@@ -4243,8 +4276,9 @@ contains
     real(dp) :: theta_val, dx, dy, sign_g, v_sed, s_b, tau_b, pd, d_b, M_cur, E_b
     real(dp) :: s_top, d_top, f_adv_b, dep_mass, rem_mass, h_dS, s_old, s_new, ds, bed_cd_v, u_star_v
     real(dp) :: xmin_p, xmax_p, ymin_p, ymax_p, ox, oy, ov, cell_area, v_cell, ds_t, w_in, phi_acc, r_ks_v
+    real(dp) :: sc_t_s_loc
     character(len=32) :: w_model_v
-    logical  :: use_combined_cvi, is_bottom_bed, is_obs_top, has_turb, use_turb_g, is_top_clear_cell, is_bot_out_cell
+    logical  :: use_combined_cvi, is_bottom_bed, is_obs_top, has_turb, use_turb_g, use_bio_g, is_top_clear_cell, is_bot_out_cell
     logical  :: dn_act, up_act, up_solid, up_air
 
     integer,  allocatable :: active_mask(:, :), cell_count(:, :)
@@ -4256,27 +4290,32 @@ contains
     nx = mesh%nx_local
     ny = mesh%ny_local
     allocate(active_mask(0:nx+1, 0:ny+1))
-    call vsm_compute_active_mask(mesh, fields_np1, s_view, cfg%enable_two_phase, active_mask)
+    call vsm_compute_active_mask(mesh, fields_np1, s_view, cfg%enable_two_phase, active_mask, cfg%biofilm)
 
     has_turb   = .false.
     use_turb_g = .false.
+    sc_t_s_loc = 0.7_dp
     w_model_v  = "VISCOUS"
     bed_cd_v   = 0.0025_dp
     u_star_v   = 0.0_dp
     r_ks_v     = 0.0_dp
     if (present(turb_cfg)) then
        if (turb_cfg%enabled) then
-          has_turb  = .true.
-          w_model_v = turb_cfg%wall_stress_model
-          bed_cd_v  = turb_cfg%bed_Cd
-          u_star_v  = turb_cfg%u_star
-          r_ks_v    = turb_cfg%roughness_ks
+          has_turb   = .true.
+          w_model_v  = turb_cfg%wall_stress_model
+          bed_cd_v   = turb_cfg%bed_Cd
+          u_star_v   = turb_cfg%u_star
+          r_ks_v     = turb_cfg%roughness_ks
+          sc_t_s_loc = turb_cfg%Sc_t_S
           if (allocated(fields_np1%mu_t)) then
              use_turb_g = .true.
-             allocate(gamma_eff_S(0:nx+1, 0:ny+1))
-             call vsm_build_effective_diffusivity(mesh, s_view%diffusivity, turb_cfg%Sc_t_S, fields_np1, gamma_eff_S)
           end if
        end if
+    end if
+    use_bio_g = (cfg%biofilm%enabled .and. allocated(fields_np1%B) .and. allocated(fields_np1%eps_f))
+    if (use_turb_g .or. use_bio_g) then
+       allocate(gamma_eff_S(0:nx+1, 0:ny+1))
+       call vsm_build_effective_diffusivity(mesh, s_view%diffusivity, sc_t_s_loc, fields_np1, gamma_eff_S, use_turb_g, cfg%biofilm)
     end if
 
     theta_val = merge(1.0_dp, 0.5_dp, trim(vsm_cfg%diffusion_time) == "IMPLICIT_EULER")
@@ -4291,7 +4330,7 @@ contains
        call vsm_solve_eulerian_ade_coupled(mesh, cfg_s, s_adv, fields_np1, active_mask, &
                                            t_n + 0.5_dp * dt, dt, sed_cfg%scheme, S)
        call vsm_solve_vertical_settling_and_bed(mesh, cfg_s, sed_cfg, fields_np1, active_mask, cfg%gy, 0.5_dp * dt, S, turb_cfg)
-       if (use_turb_g) then
+       if (use_turb_g .or. use_bio_g) then
           call vsm_solve_diffusion_coupled(mesh, cfg_s, s_view, active_mask, t_n + 0.5_dp * dt, dt, theta_val, S, gamma_eff_S)
           deallocate(gamma_eff_S)
        else
@@ -4420,7 +4459,7 @@ contains
        call exchange_halos_scalar(S, mesh)
        call vsm_apply_scalar_bc_cfg(mesh, cfg_s, S)
     end if
-    if (use_turb_g) then
+    if (use_turb_g .or. use_bio_g) then
        call vsm_solve_diffusion_coupled(mesh, cfg_s, s_view, active_mask, t_n + 0.5_dp * dt, dt, theta_val, S, gamma_eff_S)
        deallocate(gamma_eff_S)
     else

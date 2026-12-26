@@ -70,6 +70,7 @@ module module_simulation
      procedure :: run_scalar_rotation => sim_run_scalar_rotation
      procedure :: write_scalar_plume_diagnostics => sim_write_scalar_plume_diagnostics
      procedure :: write_sediment_diagnostics => sim_write_sediment_diagnostics
+     procedure :: write_biofilm_diagnostics => sim_write_biofilm_diagnostics
      ! Affectation et calcul numérique
      procedure :: solve_standard_projection => sim_solve_standard_projection
   end type simulation_t
@@ -450,6 +451,9 @@ contains
 
     ! 5. Initialisation du solveur Navier-Stokes et préconditionneurs
     call this%ns_solver%init(this%mesh, this%config)
+    if (this%config%biofilm%enabled .and. trim(this%config%mode) /= "SCALAR_ROTATION") then
+       call init_biofilm_fields(this%fields, this%mesh, this%config)
+    end if
     ! Appel de sous-programme modulaire
     call this%ns_solver%assemble_preconditioner_blocks(this%mesh, this%config, this%fields, this%config%dt)
 
@@ -470,7 +474,7 @@ contains
          this%fields%phi = 0.0_dp
          allocate(act_mask(0:nxl+1, 0:nyl+1))
          call vsm_compute_active_mask(this%mesh, this%fields, this%config%scalar_transport, &
-                                      this%config%enable_two_phase, act_mask)
+                                      this%config%enable_two_phase, act_mask, this%config%biofilm)
 
          do jj = 1, nyl
             y_c = y_center(this%mesh, jj)
@@ -537,7 +541,7 @@ contains
 
          call vsm_make_sediment_config_pair(this%config, this%config%sediment, s_view, cfg_s)
          allocate(act_mask(0:nxl+1, 0:nyl+1))
-         call vsm_compute_active_mask(this%mesh, this%fields, s_view, this%config%enable_two_phase, act_mask)
+         call vsm_compute_active_mask(this%mesh, this%fields, s_view, this%config%enable_two_phase, act_mask, this%config%biofilm)
 
          do jj = 1, nyl
             y_c = y_center(this%mesh, jj)
@@ -807,6 +811,9 @@ contains
     end if
     if (this%config%sediment%enabled .and. this%config%sediment%write_diagnostics) then
        call this%write_sediment_diagnostics(step, t, .true.)
+    end if
+    if (this%config%biofilm%enabled .and. this%config%biofilm%write_diagnostics) then
+       call this%write_biofilm_diagnostics(step, t, .true.)
     end if
     ! Appel de sous-programme modulaire
     call this%vtk_writer%write_diagnostics(this%mesh, this%fields, step, t, this%config%dt)
@@ -1080,6 +1087,11 @@ contains
            ((this%config%log_interval > 0 .and. mod(step, this%config%log_interval) == 0) .or. &
             t >= this%config%t_final - 1.0e-10_dp * (abs(this%config%t_final) + 1.0_dp))) then
           call this%write_sediment_diagnostics(step, t, .false.)
+       end if
+       if (this%config%biofilm%enabled .and. this%config%biofilm%write_diagnostics .and. &
+           ((this%config%log_interval > 0 .and. mod(step, this%config%log_interval) == 0) .or. &
+            t >= this%config%t_final - 1.0e-10_dp * (abs(this%config%t_final) + 1.0_dp))) then
+          call this%write_biofilm_diagnostics(step, t, .false.)
        end if
 
        ! Export des fichiers VTK
@@ -3932,5 +3944,82 @@ contains
     end subroutine write_csv_real_s
 
   end subroutine sim_write_sediment_diagnostics
+
+  subroutine sim_write_biofilm_diagnostics(this, step, t_cur, init_header)
+    class(simulation_t), intent(in) :: this
+    integer,             intent(in) :: step
+    real(dp),            intent(in) :: t_cur
+    logical,             intent(in) :: init_header
+
+    integer  :: nx, ny, i, j, u_csv, io_stat
+    real(dp) :: dvol, b_v, e_v, ik, uc, vc
+    real(dp) :: loc_biovol, loc_mass_bio, loc_eps_sum, loc_inv_k_max, loc_u_darcy_sum, loc_cnt
+    real(dp) :: g_biovol, g_mb, g_eps_sum, g_inv_k_max, g_ud_sum, g_cnt
+    real(dp) :: eps_mean, k_eff_min, u_darcy_mean
+    character(len=512) :: fn
+    character(len=64)  :: s1, s2, s3, s4, s5, s6
+
+    if (.not. this%config%biofilm%enabled .or. .not. allocated(this%fields%B) .or. &
+        .not. allocated(this%fields%eps_f)) return
+
+    nx = this%mesh%nx_local
+    ny = this%mesh%ny_local
+    dvol = this%mesh%dx * this%mesh%dy
+    loc_biovol = 0.0_dp; loc_mass_bio = 0.0_dp
+    loc_eps_sum = 0.0_dp; loc_inv_k_max = 0.0_dp
+    loc_u_darcy_sum = 0.0_dp; loc_cnt = 0.0_dp
+
+    do j = 1, ny
+       do i = 1, nx
+          b_v = this%fields%B(i, j)
+          if (b_v > 1.0e-9_dp) then
+             e_v = this%fields%eps_f(i, j)
+             ik  = merge(this%fields%inv_K(i, j), 0.0_dp, allocated(this%fields%inv_K))
+             uc  = 0.5_dp * (this%fields%u(i, j) + this%fields%u(i + 1, j))
+             vc  = 0.5_dp * (this%fields%v(i, j) + this%fields%v(i, j + 1))
+             loc_biovol      = loc_biovol      + (1.0_dp - e_v) * dvol
+             loc_mass_bio    = loc_mass_bio    + this%config%biofilm%rho_bio * (1.0_dp - e_v) * dvol
+             loc_eps_sum     = loc_eps_sum     + e_v
+             loc_inv_k_max   = max(loc_inv_k_max, ik)
+             loc_u_darcy_sum = loc_u_darcy_sum + hypot(uc, vc)
+             loc_cnt         = loc_cnt         + 1.0_dp
+          end if
+       end do
+    end do
+
+    g_biovol    = global_sum(this%mesh, loc_biovol)
+    g_mb        = global_sum(this%mesh, loc_mass_bio)
+    g_eps_sum   = global_sum(this%mesh, loc_eps_sum)
+    g_inv_k_max = global_max(this%mesh, loc_inv_k_max)
+    g_ud_sum    = global_sum(this%mesh, loc_u_darcy_sum)
+    g_cnt       = global_sum(this%mesh, loc_cnt)
+
+    eps_mean     = merge(g_eps_sum / g_cnt, 1.0_dp, g_cnt > 0.5_dp)
+    k_eff_min    = merge(1.0_dp / g_inv_k_max, 0.0_dp, g_inv_k_max > 1.0e-12_dp)
+    u_darcy_mean = merge(g_ud_sum / g_cnt, 0.0_dp, g_cnt > 0.5_dp)
+
+    if (this%mesh%rank == 0) then
+       fn = trim(this%config%output_dir) // "/biofilm_diagnostics.csv"
+       if (init_header) then
+          open(newunit=u_csv, file=trim(fn), status="replace", action="write", iostat=io_stat)
+       else
+          open(newunit=u_csv, file=trim(fn), status="old", position="append", action="write", iostat=io_stat)
+       end if
+       if (io_stat == 0) then
+          if (init_header) then
+             write(u_csv, '(A)') "step,t,biovolume,mass_bio,eps_mean_bio,k_eff_min,u_darcy_mean"
+          end if
+          write(s1, '(ES20.10E3)') t_cur
+          write(s2, '(ES20.10E3)') g_biovol
+          write(s3, '(ES20.10E3)') g_mb
+          write(s4, '(ES20.10E3)') eps_mean
+          write(s5, '(ES20.10E3)') k_eff_min
+          write(s6, '(ES20.10E3)') u_darcy_mean
+          write(u_csv, '(I0,6(",",A))') step, trim(adjustl(s1)), trim(adjustl(s2)), &
+               trim(adjustl(s3)), trim(adjustl(s4)), trim(adjustl(s5)), trim(adjustl(s6))
+          close(u_csv)
+       end if
+    end if
+  end subroutine sim_write_biofilm_diagnostics
 
 end module module_simulation

@@ -2,9 +2,9 @@
 module module_interface_vof
   use module_precision, only: dp
   use module_constants
-  use module_mesh, only: mesh_2d_t, x_center, y_center, x_face, y_face, is_in_obstacle, rough_sinus_bed_y
+  use module_mesh, only: mesh_2d_t, x_center, y_center, x_face, y_face, is_in_obstacle, rough_sinus_bed_y, point_obstacle_distance
   use module_fields, only: flow_fields_t
-  use module_config, only: config_t
+  use module_config, only: config_t, kozeny_carman_inv_k, biofilm_les_factor
   use module_mpi_comm, only: exchange_halos_scalar, apply_vof_bc, sync_u, sync_v, sync_cell_scalar, apply_velocity_bc
   use module_eos, only: eos_compute_chi_T, eos_compute_density
   use module_interface_reconstruction, only: interface_segment_t, cut_box_area, compute_alpha, &
@@ -23,6 +23,8 @@ module module_interface_vof
   public :: compute_curvature_and_csf
   public :: smooth_svof_helmholtz
   public :: write_vof_markers_vtk
+  public :: init_biofilm_fields
+  public :: update_biofilm_porous_fields
 
   ! Compteur de pas pour Strang splitting alterné
   integer, save :: vof_step_count = 0
@@ -1872,7 +1874,7 @@ contains
     real(dp) :: s11, s22, s12, s_ij_sq, s_mag, nu_t, ustar
     real(dp) :: g2_11, g2_22, g2_12, g2_21, tr_third, sd11, sd22, sd33, sd12, sd_sq, denom
     real(dp) :: b11, b22, b12, b_beta, g_sq
-    real(dp) :: f_w, d_wall, dist, dx_o, dy_o, nu_lam, u_star_eff, y_plus
+    real(dp) :: f_w, d_wall, dist, nu_lam, u_star_eff, y_plus
     real(dp) :: dS_dy, ri_g, mt_sw, mt_se, mt_nw, mt_ne
 
     if (.not. cfg%turbulence%enabled) return
@@ -1986,25 +1988,24 @@ contains
                 if (cfg%bc_right%btype  == BC_DIRICHLET) d_wall = min(d_wall, mesh%lx - xc)
                 if (cfg%bc_bottom%btype == BC_DIRICHLET) d_wall = min(d_wall, yc)
                 if (cfg%bc_top%btype    == BC_DIRICHLET) d_wall = min(d_wall, mesh%ly - yc)
-                if (allocated(cfg%obstacles)) then
+                if (allocated(cfg%obstacles) .and. size(cfg%obstacles) > 0) then
                    do ko = 1, size(cfg%obstacles)
-                      if (cfg%obstacles(ko)%obs_type == OBS_CYLINDER) then
-                         dist = hypot(xc - cfg%obstacles(ko)%xc, yc - cfg%obstacles(ko)%yc) - cfg%obstacles(ko)%radius
-                         if (dist > 0.0_dp) d_wall = min(d_wall, dist)
-                      else if (cfg%obstacles(ko)%obs_type == OBS_SINUS) then
-                         if (xc >= cfg%obstacles(ko)%x0 - 1.0e-9_dp .and. xc <= cfg%obstacles(ko)%x1 + 1.0e-9_dp) then
-                            dist = yc - rough_sinus_bed_y(xc, cfg%obstacles(ko)%x0, cfg%obstacles(ko)%y0, &
-                                                          cfg%obstacles(ko)%amplitude, cfg%obstacles(ko)%wavelength, &
-                                                          cfg%obstacles(ko)%phase)
-                            if (dist > 0.0_dp) d_wall = min(d_wall, dist)
-                         end if
-                      else if (cfg%obstacles(ko)%obs_type == OBS_BOX) then
-                         dx_o = max(cfg%obstacles(ko)%x0 - xc, 0.0_dp, xc - cfg%obstacles(ko)%x1)
-                         dy_o = max(cfg%obstacles(ko)%y0 - yc, 0.0_dp, yc - cfg%obstacles(ko)%y1)
-                         dist = hypot(dx_o, dy_o)
-                         if (dist > 0.0_dp) d_wall = min(d_wall, dist)
-                      end if
+                      if (cfg%obstacles(ko)%obs_type == OBS_SINUS .and. &
+                          (xc < cfg%obstacles(ko)%x0 - 1.0e-9_dp .or. xc > cfg%obstacles(ko)%x1 + 1.0e-9_dp)) cycle
+                      dist = point_obstacle_distance(xc, yc, cfg%obstacles(ko)%obs_type, cfg%obstacles(ko)%x0, &
+                                                     cfg%obstacles(ko)%y0, cfg%obstacles(ko)%x1, cfg%obstacles(ko)%y1, &
+                                                     cfg%obstacles(ko)%xc, cfg%obstacles(ko)%yc, cfg%obstacles(ko)%radius, &
+                                                     cfg%obstacles(ko)%amplitude, cfg%obstacles(ko)%wavelength, &
+                                                     cfg%obstacles(ko)%phase)
+                      if (dist > 0.0_dp) d_wall = min(d_wall, dist)
                    end do
+                else if (cfg%obs_enabled) then
+                   if (.not. (cfg%obs_type == OBS_SINUS .and. &
+                       (xc < cfg%obs_x0 - 1.0e-9_dp .or. xc > cfg%obs_x1 + 1.0e-9_dp))) then
+                      dist = point_obstacle_distance(xc, yc, cfg%obs_type, cfg%obs_x0, cfg%obs_y0, &
+                                                     cfg%obs_x1, cfg%obs_y1, cfg%obs_xc, cfg%obs_yc, cfg%obs_radius)
+                      if (dist > 0.0_dp) d_wall = min(d_wall, dist)
+                   end if
                 end if
                 if (d_wall < 1.0e9_dp) then
                    nu_lam     = max(1.0e-15_dp, cfg%mu1 / rho_c)
@@ -2034,6 +2035,10 @@ contains
              nu_t = nu_t * ((1.0_dp + 10.0_dp * max(0.0_dp, ri_g)) ** (-0.25_dp))
           end if
 
+          if (cfg%biofilm%enabled .and. allocated(fields%eps_f)) then
+             nu_t = nu_t * biofilm_les_factor(fields%eps_f(i, j), cfg%biofilm)
+          end if
+
           fields%mu_t(i, j) = max(0.0_dp, rho_c * nu_t)
        end do
     end do
@@ -2054,5 +2059,131 @@ contains
        end do
     end do
   end subroutine update_turbulence_viscosity
+
+  ! [Procédure/Module] subroutine init_biofilm_fields (Palier B1 : Biofilm poreux DBS)
+  subroutine init_biofilm_fields(fields, mesh, cfg)
+    type(flow_fields_t), intent(inout) :: fields
+    type(mesh_2d_t),     intent(in)    :: mesh
+    type(config_t),      intent(in)    :: cfg
+
+    integer  :: i, j, nx, ny, ko
+    real(dp) :: eps0, b0, delta, xc, yc, b_val, blend, dxp, dyp, d_bed, d_obs
+
+    if (.not. cfg%biofilm%enabled) return
+
+    nx = mesh%nx_local
+    ny = mesh%ny_local
+    if (.not. allocated(fields%B))     allocate(fields%B(0:nx+1, 0:ny+1))
+    if (.not. allocated(fields%eps_f)) allocate(fields%eps_f(0:nx+1, 0:ny+1))
+    if (.not. allocated(fields%inv_K)) allocate(fields%inv_K(0:nx+1, 0:ny+1))
+    fields%B     = 0.0_dp
+    fields%eps_f = 1.0_dp
+    fields%inv_K = 0.0_dp
+
+    eps0  = min(1.0_dp, max(cfg%biofilm%eps_min, cfg%biofilm%ic_eps0))
+    b0    = cfg%biofilm%rho_bio * (1.0_dp - eps0)
+    delta = max(1.0e-9_dp, cfg%biofilm%ic_smooth_delta)
+
+    do j = 1, ny
+       yc = y_center(mesh, j)
+       do i = 1, nx
+          if (allocated(fields%solid_mask)) then
+             if (fields%solid_mask(i, j) /= 0) cycle
+          end if
+          if (cfg%enable_two_phase .and. fields%C(i, j) < 0.5_dp) cycle
+
+          xc = x_center(mesh, i)
+          b_val = 0.0_dp
+          if (trim(cfg%biofilm%ic_type) == "BOX") then
+             if (xc >= cfg%biofilm%ic_x0 - 1.0e-9_dp .and. xc <= cfg%biofilm%ic_x1 + 1.0e-9_dp .and. &
+                 yc >= cfg%biofilm%ic_y0 - 1.0e-9_dp .and. yc <= cfg%biofilm%ic_y1 + 1.0e-9_dp) then
+                b_val = b0
+             end if
+          else if (trim(cfg%biofilm%ic_type) == "SMOOTH_BOX") then
+             if (xc >= cfg%biofilm%ic_x0 - 1.0e-9_dp .and. xc <= cfg%biofilm%ic_x1 + 1.0e-9_dp .and. &
+                 yc >= cfg%biofilm%ic_y0 - 1.0e-9_dp) then
+                blend = 0.5_dp * (1.0_dp - tanh((yc - cfg%biofilm%ic_y1) / delta))
+                b_val = b0 * blend
+             end if
+          else if (trim(cfg%biofilm%ic_type) == "DISK") then
+             dxp = xc - cfg%biofilm%ic_xc
+             dyp = yc - cfg%biofilm%ic_yc
+             if (dxp * dxp + dyp * dyp <= cfg%biofilm%ic_radius**2) b_val = b0
+          else if (trim(cfg%biofilm%ic_type) == "CONFORMAL_BED") then
+             d_bed = yc
+             if (allocated(cfg%obstacles) .and. size(cfg%obstacles) > 0) then
+                do ko = 1, size(cfg%obstacles)
+                   d_obs = point_obstacle_distance(xc, yc, cfg%obstacles(ko)%obs_type, cfg%obstacles(ko)%x0, &
+                                                   cfg%obstacles(ko)%y0, cfg%obstacles(ko)%x1, cfg%obstacles(ko)%y1, &
+                                                   cfg%obstacles(ko)%xc, cfg%obstacles(ko)%yc, cfg%obstacles(ko)%radius, &
+                                                   cfg%obstacles(ko)%amplitude, cfg%obstacles(ko)%wavelength, &
+                                                   cfg%obstacles(ko)%phase)
+                   d_bed = min(d_bed, d_obs)
+                end do
+             else if (cfg%obs_enabled) then
+                d_obs = point_obstacle_distance(xc, yc, cfg%obs_type, cfg%obs_x0, cfg%obs_y0, &
+                                                cfg%obs_x1, cfg%obs_y1, cfg%obs_xc, cfg%obs_yc, cfg%obs_radius)
+                d_bed = min(d_bed, d_obs)
+             end if
+             if (d_bed >= 0.0_dp .and. d_bed <= cfg%biofilm%ic_layer_thickness + 1.0e-9_dp) then
+                b_val = b0
+             end if
+          end if
+          fields%B(i, j) = b_val
+       end do
+    end do
+
+    call update_biofilm_porous_fields(fields, mesh, cfg)
+  end subroutine init_biofilm_fields
+
+  ! [Procédure/Module] subroutine update_biofilm_porous_fields (Palier B1 : Kozeny-Carman & halos MPI)
+  subroutine update_biofilm_porous_fields(fields, mesh, cfg)
+    type(flow_fields_t), intent(inout) :: fields
+    type(mesh_2d_t),     intent(in)    :: mesh
+    type(config_t),      intent(in)    :: cfg
+
+    integer  :: i, j, nx, ny
+    real(dp) :: inv_rho_bio, b_val, eps_val
+
+    if (.not. cfg%biofilm%enabled .or. .not. allocated(fields%B)) return
+
+    nx = mesh%nx_local
+    ny = mesh%ny_local
+    inv_rho_bio = 1.0_dp / max(1.0e-12_dp, cfg%biofilm%rho_bio)
+
+    do j = 1, ny
+       do i = 1, nx
+          if (allocated(fields%solid_mask)) then
+             if (fields%solid_mask(i, j) /= 0) then
+                fields%B(i, j)     = 0.0_dp
+                fields%eps_f(i, j) = 1.0_dp
+                fields%inv_K(i, j) = 0.0_dp
+                cycle
+             end if
+          end if
+          b_val   = max(0.0_dp, fields%B(i, j))
+          eps_val = min(1.0_dp, max(cfg%biofilm%eps_min, 1.0_dp - b_val * inv_rho_bio))
+          fields%B(i, j)     = b_val
+          fields%eps_f(i, j) = eps_val
+          fields%inv_K(i, j) = kozeny_carman_inv_k(b_val, eps_val, cfg%biofilm)
+       end do
+    end do
+
+    call sync_biofilm_neumann(fields%B)
+    call sync_biofilm_neumann(fields%eps_f)
+    call sync_biofilm_neumann(fields%inv_K)
+
+  contains
+
+    subroutine sync_biofilm_neumann(arr)
+      real(dp), intent(inout) :: arr(0:nx+1, 0:ny+1)
+      call sync_cell_scalar(mesh, arr)
+      if (mesh%is_boundary_left)   arr(0, :)    = arr(1, :)
+      if (mesh%is_boundary_right)  arr(nx+1, :) = arr(nx, :)
+      if (mesh%is_boundary_bottom) arr(:, 0)    = arr(:, 1)
+      if (mesh%is_boundary_top)    arr(:, ny+1) = arr(:, ny)
+    end subroutine sync_biofilm_neumann
+
+  end subroutine update_biofilm_porous_fields
 
 end module module_interface_vof

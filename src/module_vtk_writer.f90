@@ -219,6 +219,39 @@ contains
           write(vtr_unit, '(A)') '        </DataArray>'
        end if
 
+       if (allocated(fields%eps_f)) then
+          write(vtr_unit, '(A)') '        <DataArray type="Float64" Name="Porosity" format="ascii">'
+          do j = 1, mesh%ny_local
+             do i = 1, mesh%nx_local
+                write(vtr_unit, '(ES18.8E3," ")', advance="no") fields%eps_f(i, j)
+             end do
+             write(vtr_unit, *)
+          end do
+          write(vtr_unit, '(A)') '        </DataArray>'
+       end if
+
+       if (allocated(fields%B)) then
+          write(vtr_unit, '(A)') '        <DataArray type="Float64" Name="Biomass_B" format="ascii">'
+          do j = 1, mesh%ny_local
+             do i = 1, mesh%nx_local
+                write(vtr_unit, '(ES18.8E3," ")', advance="no") fields%B(i, j)
+             end do
+             write(vtr_unit, *)
+          end do
+          write(vtr_unit, '(A)') '        </DataArray>'
+       end if
+
+       if (allocated(fields%inv_K)) then
+          write(vtr_unit, '(A)') '        <DataArray type="Float64" Name="InvPermeability" format="ascii">'
+          do j = 1, mesh%ny_local
+             do i = 1, mesh%nx_local
+                write(vtr_unit, '(ES18.8E3," ")', advance="no") fields%inv_K(i, j)
+             end do
+             write(vtr_unit, *)
+          end do
+          write(vtr_unit, '(A)') '        </DataArray>'
+       end if
+
        ! Divergence div(u)
        write(vtr_unit, '(A)') '        <DataArray type="Float64" Name="Divergence" format="ascii">'
        ! Boucle spatiale sur les cellules locales selon l'axe vertical Y (ordonnées)
@@ -401,6 +434,15 @@ contains
           write(pvtr_unit, '(A)') '      <PDataArray type="Float64" Name="Viscosity"/>'
           if (allocated(fields%mu_t)) then
              write(pvtr_unit, '(A)') '      <PDataArray type="Float64" Name="TurbulentViscosity"/>'
+          end if
+          if (allocated(fields%eps_f)) then
+             write(pvtr_unit, '(A)') '      <PDataArray type="Float64" Name="Porosity"/>'
+          end if
+          if (allocated(fields%B)) then
+             write(pvtr_unit, '(A)') '      <PDataArray type="Float64" Name="Biomass_B"/>'
+          end if
+          if (allocated(fields%inv_K)) then
+             write(pvtr_unit, '(A)') '      <PDataArray type="Float64" Name="InvPermeability"/>'
           end if
           ! Affectation et calcul numérique
           write(pvtr_unit, '(A)') '      <PDataArray type="Float64" Name="Divergence"/>'
