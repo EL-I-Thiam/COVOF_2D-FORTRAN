@@ -44,6 +44,7 @@ module module_scalar_vsm
   public :: vsm_step_coupled
   public :: vsm_compute_settling_velocity, vsm_make_sediment_config_pair
   public :: vsm_init_particles_sediment, vsm_solve_vertical_settling_and_bed, vsm_step_sediment
+  public :: vsm_apply_eulerian_delta_to_particles
 
   !-----------------------------------------------------------------------------
   ! Interface abstraite pour condition initiale analytique phi_0(x, y)
@@ -4560,5 +4561,71 @@ contains
     end if
     deallocate(active_mask, S_star)
   end subroutine vsm_step_sediment
+
+  subroutine vsm_apply_eulerian_delta_to_particles(solver, mesh, vsm_cfg, sed_cfg, cfg, fields, s_pre, s_post)
+    type(scalar_vsm_solver_t), intent(inout) :: solver
+    type(mesh_2d_t),           intent(in)    :: mesh
+    type(vsm_config_t),        intent(in)    :: vsm_cfg
+    type(sediment_config_t),   intent(in)    :: sed_cfg
+    type(config_t),            intent(in)    :: cfg
+    type(flow_fields_t),       intent(in)    :: fields
+    real(dp),                  intent(in)    :: s_pre(0:, 0:), s_post(0:, 0:)
+
+    integer  :: nx, ny, i, j, P, px, py
+    real(dp) :: loc_diff, dvol, wx, wy, xmin, ymin, xp, yp
+    type(scalar_transport_config_t) :: s_cfg
+    type(config_t)                  :: cfg_s
+    integer,  allocatable :: active_mask(:, :)
+    real(dp), allocatable :: num_acc(:, :), den_acc(:, :), vol_p2g(:, :)
+
+    nx = mesh%nx_local
+    ny = mesh%ny_local
+    loc_diff = 0.0_dp
+    do j = 1, ny
+       do i = 1, nx
+          loc_diff = max(loc_diff, abs(s_post(i, j) - s_pre(i, j)))
+       end do
+    end do
+    if (global_max(mesh, loc_diff) <= 1.0e-15_dp) return
+
+    call vsm_make_sediment_config_pair(cfg, sed_cfg, s_cfg, cfg_s)
+    allocate(active_mask(0:nx+1, 0:ny+1), num_acc(0:nx+1, 0:ny+1), &
+             den_acc(0:nx+1, 0:ny+1), vol_p2g(0:nx+1, 0:ny+1))
+    call vsm_compute_active_mask(mesh, fields, s_cfg, cfg%enable_two_phase, active_mask, cfg%biofilm)
+    call accumulate_p2g_overlaps(mesh, solver, active_mask, .false., .true., num_acc, den_acc)
+
+    dvol = mesh%dx * mesh%dy
+    vol_p2g = dvol
+    do j = 1, ny
+       do i = 1, nx
+          if (den_acc(i, j) > 1.0e-30_dp) vol_p2g(i, j) = den_acc(i, j)
+       end do
+    end do
+    call apply_conservative_overlap_flip(mesh, solver, active_mask, .false., .true., .true., &
+                                         num_acc, den_acc, vol_p2g, s_pre, s_post)
+
+    P = max(1, vsm_cfg%ppdpc)
+    wx = mesh%dx / real(P, dp)
+    wy = mesh%dy / real(P, dp)
+    do j = 1, ny
+       ymin = y_face(mesh, j)
+       do i = 1, nx
+          if (active_mask(i, j) == 0) cycle
+          if (den_acc(i, j) <= 1.0e-30_dp .and. s_post(i, j) > 1.0e-15_dp) then
+             xmin = x_face(mesh, i)
+             do py = 0, P - 1
+                yp = ymin + (real(py, dp) + 0.5_dp) * wy
+                do px = 0, P - 1
+                   xp = xmin + (real(px, dp) + 0.5_dp) * wx
+                   call ensure_vsm_capacity(solver, solver%count + 16)
+                   solver%count = solver%count + 1
+                   solver%particles(solver%count) = vsm_particle_t(xp, yp, s_post(i, j), wx, wy, i, j, .true.)
+                end do
+             end do
+          end if
+       end do
+    end do
+    deallocate(active_mask, num_acc, den_acc, vol_p2g)
+  end subroutine vsm_apply_eulerian_delta_to_particles
 
 end module module_scalar_vsm

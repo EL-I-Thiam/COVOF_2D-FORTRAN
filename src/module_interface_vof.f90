@@ -29,6 +29,7 @@ module module_interface_vof
   public :: init_biofilm_fields
   public :: update_biofilm_porous_fields
   public :: step_biofilm_growth
+  public :: compute_biofilm_hydraulic_metrics
 
   ! Compteur de pas pour Strang splitting alterné
   integer, save :: vof_step_count = 0
@@ -2280,7 +2281,7 @@ contains
     integer  :: i, j, nx, ny, di, dj, ni, nj, pass_id, n_passes, n_elig
     real(dp) :: dx, dy, dvol, loc_sub_rate, phi_pos, lam
     real(dp) :: b_max, b_surf_thresh, c_log, loc_det_mass, loc_slough_mass, loc_max_sigma_vm
-    real(dp) :: b_old, uc, du, mu_tot, tau_w, sigma_vm, r_slough, r_tot
+    real(dp) :: b_old, uc, du, mu_tot, tau_w, sigma_vm, r_slough, r_tot, dm_att
     real(dp) :: g11, g22, g12, g21, s_ij_sq, s_mag, g_monod, denom, shear_inh, g_net, r_det
     real(dp) :: exponent, b_new, dm, loc_excess, glob_excess, ex, cap_sum, cap, move_amt, share
     logical  :: use_log_bottom, has_att, is_surface, has_anchor, slough_active
@@ -2432,7 +2433,14 @@ contains
                    end do
                 end do outer_att
              end if
-             if (has_anchor) b_new = b_new + dt_bio * cfg%biofilm%k_att * max(0.0_dp, fields%S(i, j))
+             if (has_anchor) then
+                dm_att = min(dt_bio * cfg%biofilm%k_att * max(0.0_dp, fields%S(i, j)), &
+                             max(0.0_dp, fields%S(i, j)) * max(1.0_dp, cfg%biofilm%rho_bio))
+                b_new = b_new + dm_att
+                if (cfg%biofilm%couple_detachment_to_sediment .and. cfg%sediment%enabled .and. allocated(fields%S)) then
+                   fields%S(i, j) = max(0.0_dp, fields%S(i, j) - dm_att / max(1.0_dp, cfg%biofilm%rho_bio))
+                end if
+             end if
           end if
           B_work(i, j) = max(0.0_dp, b_new)
 
@@ -2546,5 +2554,77 @@ contains
     end function is_fluid_cell_bio
 
   end subroutine step_biofilm_growth
+
+  subroutine compute_biofilm_hydraulic_metrics(fields, mesh, cfg, re_k_max, cf_eff, n_manning_eff)
+    type(flow_fields_t), intent(in)  :: fields
+    type(mesh_2d_t),     intent(in)  :: mesh
+    type(config_t),      intent(in)  :: cfg
+    real(dp),            intent(out) :: re_k_max, cf_eff, n_manning_eff
+
+    integer  :: nx, ny, i, j
+    real(dp) :: dx, dy, dvol, c_log, c_w, uc, vc, g11, g22, g12, g21, s_ij_sq, s_mag
+    real(dp) :: mu_tot, rho_c, tau_w, du, k_eff, u_tau, nu_lam
+    real(dp) :: loc_rek, loc_tau_s, loc_tau_c, loc_u_s, loc_w_s
+    real(dp) :: g_tau_s, g_tau_c, g_u_s, g_w_s, tau_b_mean, u_bulk, h_water, g_ref
+    logical  :: use_log_bottom
+
+    nx = mesh%nx_local; ny = mesh%ny_local
+    dx = mesh%dx; dy = mesh%dy; dvol = dx * dy
+    use_log_bottom = (cfg%turbulence%enabled .and. trim(cfg%turbulence%wall_stress_model) == "LOG_LAW" .and. &
+                      cfg%turbulence%roughness_ks > 0.0_dp)
+    c_log = merge(nikuradse_log_coeff(dy, cfg%turbulence%roughness_ks), 0.0_dp, use_log_bottom)
+
+    loc_rek = 0.0_dp; loc_tau_s = 0.0_dp; loc_tau_c = 0.0_dp
+    loc_u_s = 0.0_dp; loc_w_s = 0.0_dp
+
+    do j = 1, ny
+       do i = 1, nx
+          if (allocated(fields%solid_mask)) then
+             if (fields%solid_mask(i, j) /= 0) cycle
+          end if
+          c_w = merge(max(0.0_dp, min(1.0_dp, fields%C(i, j))), 1.0_dp, cfg%enable_two_phase)
+          if (cfg%enable_two_phase .and. c_w < 0.5_dp) cycle
+
+          uc = 0.5_dp * (fields%u(i, j) + fields%u(i + 1, j))
+          vc = 0.5_dp * (fields%v(i, j) + fields%v(i, j + 1))
+          loc_u_s = loc_u_s + hypot(uc, vc) * c_w * dvol
+          loc_w_s = loc_w_s + c_w * dvol
+
+          call compute_cell_vel_grad(mesh, fields, i, j, dx, dy, g11, g22, g12, g21, s_ij_sq, s_mag)
+          mu_tot = max(1.0e-12_dp, fields%mu(i, j))
+          rho_c  = max(1.0e-12_dp, fields%rho(i, j))
+          tau_w  = mu_tot * s_mag
+          if (use_log_bottom .and. j == 1 .and. mesh%is_boundary_bottom .and. cfg%bc_bottom%btype == BC_DIRICHLET) then
+             du = abs(uc - cfg%bc_bottom%u)
+             tau_w = max(tau_w, rho_c * c_log * du * du)
+          end if
+          if (j == 1 .and. mesh%is_boundary_bottom) then
+             loc_tau_s = loc_tau_s + tau_w
+             loc_tau_c = loc_tau_c + 1.0_dp
+          end if
+          if (allocated(fields%B) .and. allocated(fields%eps_f) .and. allocated(fields%inv_K)) then
+             if (fields%eps_f(i, j) <= 0.95_dp .and. fields%inv_K(i, j) > 1.0_dp) then
+                k_eff  = 1.0_dp / fields%inv_K(i, j)
+                u_tau  = sqrt(tau_w / rho_c)
+                nu_lam = max(1.0e-12_dp, cfg%mu1 / rho_c)
+                loc_rek = max(loc_rek, sqrt(k_eff) * u_tau / nu_lam)
+             end if
+          end if
+       end do
+    end do
+
+    re_k_max = global_max(mesh, loc_rek)
+    g_tau_s  = global_sum(mesh, loc_tau_s)
+    g_tau_c  = global_sum(mesh, loc_tau_c)
+    g_u_s    = global_sum(mesh, loc_u_s)
+    g_w_s    = global_sum(mesh, loc_w_s)
+
+    tau_b_mean = merge(g_tau_s / g_tau_c, 0.0_dp, g_tau_c > 0.5_dp)
+    u_bulk     = merge(g_u_s / g_w_s, 0.0_dp, g_w_s > 1.0e-12_dp)
+    h_water    = g_w_s / max(1.0e-12_dp, mesh%lx)
+    g_ref      = max(9.81_dp, abs(cfg%gy))
+    cf_eff        = (2.0_dp * tau_b_mean) / max(1.0e-12_dp, cfg%rho1 * u_bulk * u_bulk)
+    n_manning_eff = sqrt(0.5_dp * max(0.0_dp, cf_eff)) * (max(1.0e-12_dp, h_water) ** (1.0_dp / 6.0_dp)) / sqrt(g_ref)
+  end subroutine compute_biofilm_hydraulic_metrics
 
 end module module_interface_vof

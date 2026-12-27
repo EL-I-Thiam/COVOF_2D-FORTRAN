@@ -742,7 +742,8 @@ contains
     ! Déclaration de variable locale / paramètre de calcul
     integer  :: step, total_iters, uzawa_max, m, iters, i, j, bio_accum_steps
     real(dp) :: bio_accum_dt, dt_bio
-    logical  :: bio_changed
+    logical  :: bio_changed, sed_uses_vsm, sed_prop_changed
+    real(dp), allocatable :: s_pre_bio(:, :)
     ! Déclaration de variable locale / paramètre de calcul
     real(dp), allocatable :: state_vector(:), rhs(:), u_prev(:, :)
 
@@ -1006,7 +1007,7 @@ contains
           end if
        end if
 
-       ! 7.10 Biofilm actif Palier B2/B3 (Monod, croissance/erosion/sloughing von Mises, FCT 1/8 & preconditionneur)
+       ! 7.10 Biofilm actif Palier B2/B4 (Monod, croissance/erosion/sloughing, couplage VSM sediment, FCT 1/8 & preconditionneur)
        if (this%config%biofilm%enabled .and. &
            (this%config%biofilm%reaction_enabled .or. this%config%biofilm%growth_enabled .or. &
             (this%config%biofilm%k_slough > 0.0_dp .and. this%config%biofilm%sigma_vm_crit > 0.0_dp))) then
@@ -1015,20 +1016,43 @@ contains
           if (((.not. this%config%biofilm%growth_enabled) .and. &
                (.not. (this%config%biofilm%k_slough > 0.0_dp .and. this%config%biofilm%sigma_vm_crit > 0.0_dp))) .or. &
               bio_accum_steps >= this%config%biofilm%update_interval) then
+             sed_uses_vsm = this%config%sediment%enabled .and. &
+                            (trim(this%config%sediment%scheme) == "VSM_CVI" .or. &
+                             trim(this%config%sediment%scheme) == "VSM_BILINEAR" .or. &
+                             trim(this%config%sediment%scheme) == "COMBINED_CVI" .or. &
+                             this%config%vsm%enabled)
+             if (sed_uses_vsm .and. (this%config%biofilm%couple_detachment_to_sediment .or. &
+                 this%config%biofilm%k_att > 0.0_dp) .and. allocated(this%fields%S)) then
+                if (allocated(s_pre_bio)) deallocate(s_pre_bio)
+                allocate(s_pre_bio, source=this%fields%S)
+             end if
              dt_bio = bio_accum_dt * max(0.0_dp, this%config%biofilm%time_accel)
              call step_biofilm_growth(this%fields, this%mesh, this%config, dt_bio, bio_changed)
              if (bio_changed) then
+                if (allocated(s_pre_bio)) then
+                   call vsm_apply_eulerian_delta_to_particles( &
+                        this%sediment_vsm_solver, this%mesh, this%config%vsm, &
+                        this%config%sediment, this%config, this%fields, s_pre_bio, this%fields%S)
+                   deallocate(s_pre_bio)
+                end if
+                sed_prop_changed = this%config%sediment%enabled .and. &
+                                   (trim(this%config%sediment%buoyancy_mode) == "FULL_DENSITY" .or. &
+                                    trim(this%config%sediment%viscosity_model) == "KRIEGER_DOUGHERTY" .or. &
+                                    this%config%turbulence%buoyancy_damping)
                 if (this%config%turbulence%enabled) then
                    call update_turbulence_viscosity(this%fields, this%mesh, this%config)
                 end if
                 if (this%config%turbulence%enabled .or. &
                     this%config%viscosity_model == VISC_HERSCHEL_BULKLEY .or. &
                     this%config%viscosity_model == VISC_CARREAU_YASUDA .or. &
-                    trim(this%config%biofilm%rheology_model) /= "NONE") then
+                    trim(this%config%biofilm%rheology_model) /= "NONE" .or. &
+                    sed_prop_changed) then
                    call update_physical_properties(this%fields, this%mesh, this%config, &
                         skip_rho_update=((.not. this%config%compressible) .and. (.not. this%config%enable_two_phase)))
                 end if
                 call this%ns_solver%assemble_preconditioner_blocks(this%mesh, this%config, this%fields, dt)
+             else if (allocated(s_pre_bio)) then
+                deallocate(s_pre_bio)
              end if
              bio_accum_steps = 0
              bio_accum_dt = 0.0_dp
@@ -3993,9 +4017,9 @@ contains
     real(dp) :: dvol, b_v, e_v, ik, uc, vc, b_max_ref, loc_b_max, g_b_max, max_b_ratio
     real(dp) :: loc_biovol, loc_mass_bio, loc_eps_sum, loc_inv_k_max, loc_u_darcy_sum, loc_cnt
     real(dp) :: g_biovol, g_mb, g_eps_sum, g_inv_k_max, g_ud_sum, g_cnt
-    real(dp) :: eps_mean, k_eff_min, u_darcy_mean
+    real(dp) :: eps_mean, k_eff_min, u_darcy_mean, re_k_max, cf_eff, n_manning_eff
     character(len=512) :: fn
-    character(len=64)  :: s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11
+    character(len=64)  :: s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14
 
     if (.not. this%config%biofilm%enabled .or. .not. allocated(this%fields%B) .or. &
         .not. allocated(this%fields%eps_f)) return
@@ -4039,6 +4063,7 @@ contains
     k_eff_min    = merge(1.0_dp / g_inv_k_max, 0.0_dp, g_inv_k_max > 1.0e-12_dp)
     u_darcy_mean = merge(g_ud_sum / g_cnt, 0.0_dp, g_cnt > 0.5_dp)
     max_b_ratio  = g_b_max / b_max_ref
+    call compute_biofilm_hydraulic_metrics(this%fields, this%mesh, this%config, re_k_max, cf_eff, n_manning_eff)
 
     if (this%mesh%rank == 0) then
        fn = trim(this%config%output_dir) // "/biofilm_diagnostics.csv"
@@ -4051,7 +4076,7 @@ contains
           if (init_header) then
              write(u_csv, '(A)') "step,t,biovolume,mass_bio,eps_mean_bio,k_eff_min,u_darcy_mean," // &
                                  "max_biomass_ratio,substrate_consumed_rate,detached_mass_step," // &
-                                 "sloughed_mass_step,max_sigma_vm"
+                                 "sloughed_mass_step,max_sigma_vm,re_k_max,cf_eff,n_manning_eff"
           end if
           write(s1, '(ES20.10E3)') t_cur
           write(s2, '(ES20.10E3)') g_biovol
@@ -4064,10 +4089,13 @@ contains
           write(s9, '(ES20.10E3)') this%fields%biofilm_detached_mass
           write(s10, '(ES20.10E3)') this%fields%biofilm_sloughed_mass
           write(s11, '(ES20.10E3)') this%fields%biofilm_max_sigma_vm
-          write(u_csv, '(I0,11(",",A))') step, trim(adjustl(s1)), trim(adjustl(s2)), &
+          write(s12, '(ES20.10E3)') re_k_max
+          write(s13, '(ES20.10E3)') cf_eff
+          write(s14, '(ES20.10E3)') n_manning_eff
+          write(u_csv, '(I0,14(",",A))') step, trim(adjustl(s1)), trim(adjustl(s2)), &
                trim(adjustl(s3)), trim(adjustl(s4)), trim(adjustl(s5)), trim(adjustl(s6)), &
                trim(adjustl(s7)), trim(adjustl(s8)), trim(adjustl(s9)), trim(adjustl(s10)), &
-               trim(adjustl(s11))
+               trim(adjustl(s11)), trim(adjustl(s12)), trim(adjustl(s13)), trim(adjustl(s14))
           close(u_csv)
        end if
     end if
