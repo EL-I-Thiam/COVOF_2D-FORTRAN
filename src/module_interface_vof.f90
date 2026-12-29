@@ -4,7 +4,7 @@ module module_interface_vof
   use module_constants
   use module_mesh, only: mesh_2d_t, x_center, y_center, x_face, y_face, is_in_obstacle, &
                          rough_sinus_bed_y, point_obstacle_distance, nikuradse_log_coeff
-  use module_fields, only: flow_fields_t
+  use module_fields, only: flow_fields_t, ensure_tensorial_allocated
   use module_config, only: config_t, kozeny_carman_inv_k, biofilm_les_factor, monod_consumption_coeff, &
                          eval_herschel_bulkley_mu, eval_carreau_yasuda_mu, eval_von_mises_stress_2d
   use module_mpi_comm, only: exchange_halos_scalar, apply_vof_bc, sync_u, sync_v, &
@@ -22,6 +22,7 @@ module module_interface_vof
   public :: set_initial_conditions
   public :: advect_vof
   public :: update_physical_properties
+  public :: compute_tensorial_viscosities
   public :: update_turbulence_viscosity
   public :: compute_curvature_and_csf
   public :: smooth_svof_helmholtz
@@ -377,7 +378,7 @@ contains
     call exchange_halos_scalar(fields%C, mesh)
     ! Appel de sous-programme modulaire
     call apply_vof_bc(fields, mesh, cfg)
-    if (cfg%compressible) then
+    if (cfg%compressible .and. cfg%ic_type /= IC_SOD_SHOCK_TUBE) then
        if (cfg%ic_p0 > 0.0_dp) then
           fields%p = cfg%ic_p0
           fields%p_old = cfg%ic_p0
@@ -697,6 +698,7 @@ contains
              end do
           end do
        end if
+       call compute_tensorial_viscosities(fields, mesh, cfg)
        ! Retour à la procédure appelante
        return
     end if
@@ -833,6 +835,7 @@ contains
           end if
        end do
     end do
+    call compute_tensorial_viscosities(fields, mesh, cfg)
   contains
     real(dp) function eval_fluid_rheo_f90(ic, jc, base_mu)
       integer,  intent(in) :: ic, jc
@@ -1892,7 +1895,8 @@ contains
           if (nrm > 1.0e-12_dp) then
              snx = snx / nrm; sny = sny / nrm
              segments(0, j)%nx = snx; segments(0, j)%ny = sny
-             segments(0, j)%alpha = compute_alpha(x_face(mesh, 0), x_face(mesh, 1), y_face(mesh, j), y_face(mesh, j + 1), snx, sny, c_val)
+             segments(0, j)%alpha = compute_alpha(x_face(mesh, 0), x_face(mesh, 1), &
+                                                  y_face(mesh, j), y_face(mesh, j + 1), snx, sny, c_val)
           end if
        end if
        c_val = c_field(nx + 1, j)
@@ -1901,7 +1905,8 @@ contains
           if (nrm > 1.0e-12_dp) then
              snx = snx / nrm; sny = sny / nrm
              segments(nx + 1, j)%nx = snx; segments(nx + 1, j)%ny = sny
-             segments(nx + 1, j)%alpha = compute_alpha(x_face(mesh, nx + 1), x_face(mesh, nx + 2), y_face(mesh, j), y_face(mesh, j + 1), snx, sny, c_val)
+             segments(nx + 1, j)%alpha = compute_alpha(x_face(mesh, nx + 1), x_face(mesh, nx + 2), &
+                                                       y_face(mesh, j), y_face(mesh, j + 1), snx, sny, c_val)
           end if
        end if
     end do
@@ -1913,7 +1918,8 @@ contains
           if (nrm > 1.0e-12_dp) then
              snx = snx / nrm; sny = sny / nrm
              segments(i, 0)%nx = snx; segments(i, 0)%ny = sny
-             segments(i, 0)%alpha = compute_alpha(x_face(mesh, i), x_face(mesh, i + 1), y_face(mesh, 0), y_face(mesh, 1), snx, sny, c_val)
+             segments(i, 0)%alpha = compute_alpha(x_face(mesh, i), x_face(mesh, i + 1), &
+                                                  y_face(mesh, 0), y_face(mesh, 1), snx, sny, c_val)
           end if
        end if
        c_val = c_field(i, ny + 1)
@@ -1922,7 +1928,8 @@ contains
           if (nrm > 1.0e-12_dp) then
              snx = snx / nrm; sny = sny / nrm
              segments(i, ny + 1)%nx = snx; segments(i, ny + 1)%ny = sny
-             segments(i, ny + 1)%alpha = compute_alpha(x_face(mesh, i), x_face(mesh, i + 1), y_face(mesh, ny + 1), y_face(mesh, ny + 2), snx, sny, c_val)
+             segments(i, ny + 1)%alpha = compute_alpha(x_face(mesh, i), x_face(mesh, i + 1), &
+                                                       y_face(mesh, ny + 1), y_face(mesh, ny + 2), snx, sny, c_val)
           end if
        end if
     end do
@@ -2626,5 +2633,120 @@ contains
     cf_eff        = (2.0_dp * tau_b_mean) / max(1.0e-12_dp, cfg%rho1 * u_bulk * u_bulk)
     n_manning_eff = sqrt(0.5_dp * max(0.0_dp, cf_eff)) * (max(1.0e-12_dp, h_water) ** (1.0_dp / 6.0_dp)) / sqrt(g_ref)
   end subroutine compute_biofilm_hydraulic_metrics
+
+  pure real(dp) function eval_nvl_mu(c_val, mu1, mu2, nvl_mode, is_elongation)
+    real(dp), intent(in) :: c_val, mu1, mu2
+    integer,  intent(in) :: nvl_mode
+    logical,  intent(in) :: is_elongation
+    real(dp) :: c_cl, den
+
+    c_cl = min(1.0_dp, max(0.0_dp, c_val))
+    select case (nvl_mode)
+    case (NVL_DISCONTINUOUS)
+       if (c_cl >= 0.5_dp) then
+          eval_nvl_mu = mu1
+       else
+          eval_nvl_mu = mu2
+       end if
+    case (NVL_ARITHMETIC)
+       eval_nvl_mu = (1.0_dp - c_cl) * mu2 + c_cl * mu1
+    case (NVL_MIXED)
+       if (is_elongation) then
+          eval_nvl_mu = (1.0_dp - c_cl) * mu2 + c_cl * mu1
+       else
+          den = c_cl * mu2 + (1.0_dp - c_cl) * mu1
+          eval_nvl_mu = (mu1 * mu2) / max(1.0e-30_dp, den)
+       end if
+    case default
+       den = c_cl * mu2 + (1.0_dp - c_cl) * mu1
+       eval_nvl_mu = (mu1 * mu2) / max(1.0e-30_dp, den)
+    end select
+  end function eval_nvl_mu
+
+  subroutine compute_tensorial_viscosities(fields, mesh, cfg)
+    type(flow_fields_t), intent(inout) :: fields
+    type(mesh_2d_t),     intent(in)    :: mesh
+    type(config_t),      intent(in)    :: cfg
+
+    integer  :: i, j, nx, ny
+    real(dp) :: lam_rat, c_loc, c_mu, mu_c, mu_e, mt_loc
+    logical  :: has_mut, has_mut_nd, use_cs
+
+    if (cfg%viscous_model /= VISCOUS_TENSORIAL) return
+    nx = mesh%nx_local; ny = mesh%ny_local
+    call ensure_tensorial_allocated(fields, nx, ny)
+
+    has_mut    = cfg%turbulence%enabled .and. allocated(fields%mu_t)
+    has_mut_nd = cfg%turbulence%enabled .and. allocated(fields%mu_t_node)
+    use_cs     = cfg%enable_two_phase .and. cfg%enable_svof_smoothing .and. allocated(fields%C_s)
+    if (cfg%has_lambda_ratio) then
+       lam_rat = cfg%lambda_ratio
+    else if (cfg%compressible) then
+       lam_rat = -2.0_dp / 3.0_dp
+    else
+       lam_rat = 0.0_dp
+    end if
+
+    if (cfg%enable_two_phase) then
+       if (use_cs) then
+          call exchange_halos_scalar(fields%C_s, mesh)
+          if (mesh%is_boundary_left)   fields%C_s(0,    :) = fields%C_s(1,  :)
+          if (mesh%is_boundary_right)  fields%C_s(nx+1, :) = fields%C_s(nx, :)
+          if (mesh%is_boundary_bottom) fields%C_s(:,    0) = fields%C_s(:,  1)
+          if (mesh%is_boundary_top)    fields%C_s(:, ny+1) = fields%C_s(:, ny)
+          if (mesh%is_boundary_left  .and. mesh%is_boundary_bottom) fields%C_s(0,    0)    = fields%C_s(1,  1)
+          if (mesh%is_boundary_right .and. mesh%is_boundary_bottom) fields%C_s(nx+1, 0)    = fields%C_s(nx, 1)
+          if (mesh%is_boundary_left  .and. mesh%is_boundary_top)    fields%C_s(0,    ny+1) = fields%C_s(1,  ny)
+          if (mesh%is_boundary_right .and. mesh%is_boundary_top)    fields%C_s(nx+1, ny+1) = fields%C_s(nx, ny)
+       else
+          call exchange_halos_scalar(fields%C, mesh)
+          if (mesh%is_boundary_left)   fields%C(0,    :) = fields%C(1,  :)
+          if (mesh%is_boundary_right)  fields%C(nx+1, :) = fields%C(nx, :)
+          if (mesh%is_boundary_bottom) fields%C(:,    0) = fields%C(:,  1)
+          if (mesh%is_boundary_top)    fields%C(:, ny+1) = fields%C(:, ny)
+          if (mesh%is_boundary_left  .and. mesh%is_boundary_bottom) fields%C(0,    0)    = fields%C(1,  1)
+          if (mesh%is_boundary_right .and. mesh%is_boundary_bottom) fields%C(nx+1, 0)    = fields%C(nx, 1)
+          if (mesh%is_boundary_left  .and. mesh%is_boundary_top)    fields%C(0,    ny+1) = fields%C(1,  ny)
+          if (mesh%is_boundary_right .and. mesh%is_boundary_top)    fields%C(nx+1, ny+1) = fields%C(nx, ny)
+       end if
+
+       do j = 0, ny + 1
+          do i = 0, nx + 1
+             if (use_cs) then
+                c_loc = fields%C_s(i, j)
+             else
+                c_loc = fields%C(i, j)
+             end if
+             mt_loc = 0.0_dp
+             if (has_mut) mt_loc = fields%mu_t(i, j)
+             mu_c = eval_nvl_mu(c_loc, cfg%mu1, cfg%mu2, cfg%tensorial_nvl, .true.) + mt_loc
+             fields%kappa_v(i, j)  = cfg%kappa_ratio * mu_c
+             fields%lambda_v(i, j) = lam_rat * mu_c
+          end do
+       end do
+
+       do j = 1, ny + 1
+          do i = 1, nx + 1
+             if (use_cs) then
+                c_mu = 0.25_dp * (fields%C_s(i-1, j-1) + fields%C_s(i, j-1) + &
+                                  fields%C_s(i-1, j)   + fields%C_s(i, j))
+             else
+                c_mu = 0.25_dp * (fields%C(i-1, j-1) + fields%C(i, j-1) + &
+                                  fields%C(i-1, j)   + fields%C(i, j))
+             end if
+             mt_loc = 0.0_dp
+             if (has_mut_nd) mt_loc = fields%mu_t_node(i, j)
+             mu_e = eval_nvl_mu(c_mu, cfg%mu1, cfg%mu2, cfg%tensorial_nvl, .false.) + mt_loc
+             fields%zeta_node(i, j) = cfg%zeta_ratio * mu_e
+             fields%eta_node(i, j)  = cfg%eta_ratio  * mu_e
+          end do
+       end do
+    else
+       fields%kappa_v   = cfg%kappa_ratio * fields%mu
+       fields%lambda_v  = lam_rat * fields%mu
+       fields%zeta_node = cfg%zeta_ratio * fields%mu_node
+       fields%eta_node  = cfg%eta_ratio  * fields%mu_node
+    end if
+  end subroutine compute_tensorial_viscosities
 
 end module module_interface_vof

@@ -192,7 +192,8 @@ contains
           ! Dernier élément du chemin : extraire la valeur
           start_pos = pos_colon + 1
           ! Boucle d'itération numérique
-          do while (start_pos <= len(cur_buf) .and. (cur_buf(start_pos:start_pos) == ' ' .or. cur_buf(start_pos:start_pos) == char(9)))
+          do while (start_pos <= len(cur_buf) .and. &
+                    (cur_buf(start_pos:start_pos) == ' ' .or. cur_buf(start_pos:start_pos) == char(9)))
              ! Affectation et calcul numérique
              start_pos = start_pos + 1
           end do

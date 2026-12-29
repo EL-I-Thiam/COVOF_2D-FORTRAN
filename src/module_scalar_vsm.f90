@@ -3081,7 +3081,8 @@ contains
     deallocate(a_p, a_w, a_e, a_s, a_n, rhs, sol)
   end subroutine vsm_solve_diffusion_coupled
 
-  subroutine vsm_solve_eulerian_ade_coupled(mesh, cfg, s_cfg, fields, active_mask, t_mid, dt, scheme, phi, gamma_field, bio_cfg, B_field)
+  subroutine vsm_solve_eulerian_ade_coupled(mesh, cfg, s_cfg, fields, active_mask, t_mid, dt, &
+                                            scheme, phi, gamma_field, bio_cfg, B_field)
     type(mesh_2d_t),                 intent(in)    :: mesh
     type(config_t),                  intent(in)    :: cfg
     type(scalar_transport_config_t), intent(in)    :: s_cfg
@@ -3418,7 +3419,8 @@ contains
     solver%count = idx
   end subroutine vsm_init_particles_coupled
 
-  subroutine vsm_step_coupled(solver, mesh, vsm_cfg, s_cfg, cfg, fields_n_u, fields_n_v, fields_np1, t_n, dt, phi, turb_cfg, combined_diag, allow_bio_reaction)
+  subroutine vsm_step_coupled(solver, mesh, vsm_cfg, s_cfg, cfg, fields_n_u, fields_n_v, &
+                              fields_np1, t_n, dt, phi, turb_cfg, combined_diag, allow_bio_reaction)
     type(scalar_vsm_solver_t),       intent(inout) :: solver
     type(mesh_2d_t),                 intent(in)    :: mesh
     type(vsm_config_t),              intent(in)    :: vsm_cfg

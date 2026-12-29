@@ -420,7 +420,8 @@ contains
             ! Affectation et calcul numérique
             '  <PRectilinearGrid WholeExtent="0 ', mesh%nx_global, ' 0 ', mesh%ny_global, ' 0 0" GhostLevel="0">'
           ! Affectation et calcul numérique
-          write(pvtr_unit, '(A)') '    <PCellData Scalars="PhaseIndicator,Pressure,Density,Viscosity,Divergence" Vectors="Velocity">'
+          write(pvtr_unit, '(A)') &
+            '    <PCellData Scalars="PhaseIndicator,Pressure,Density,Viscosity,Divergence" Vectors="Velocity">'
           ! Affectation et calcul numérique
           write(pvtr_unit, '(A)') '      <PDataArray type="Float64" Name="PhaseIndicator"/>'
           if (allocated(fields%C_s)) then
@@ -526,7 +527,8 @@ contains
     real(dp) :: local_max_u, local_max_div, dvol, y_pos, c_val, ind_bubble
     ! Déclaration de variable locale / paramètre de calcul
     real(dp) :: uc, vc, speed2, speed, div_val, u2p, v2p
-    real(dp) :: local_mass_gas, global_mass_gas, local_p_gas, global_p_gas, avg_rho_gas, avg_p_gas, local_gas_vol, global_gas_vol, rho_gas_c, ind_gas
+    real(dp) :: local_mass_gas, global_mass_gas, local_p_gas, global_p_gas, avg_rho_gas, avg_p_gas
+    real(dp) :: local_gas_vol, global_gas_vol, rho_gas_c, ind_gas
     ! Déclaration de variable locale / paramètre de calcul
     real(dp) :: global_vol, global_y_integral, global_v_integral, global_ke
     ! Déclaration de variable locale / paramètre de calcul
@@ -636,7 +638,7 @@ contains
 
     ! Évaluation de la condition logique
     if (mesh%rank == 0 .and. this%is_open) then
-       write(this%csv_unit, '(I0,",",ES14.6,",",ES14.6,",",ES14.6,",",ES14.6,",",ES14.6,",",ES14.6,",",ES14.6,",",ES14.6,",",ES14.6,",",ES14.6)') &
+       write(this%csv_unit, '(I0,",",9(ES14.6,","),ES14.6)') &
          step, time, dt, yc, vc_mean, global_vol, global_ke, global_max_u, global_max_div, avg_rho_gas, avg_p_gas
        flush(this%csv_unit)
     end if

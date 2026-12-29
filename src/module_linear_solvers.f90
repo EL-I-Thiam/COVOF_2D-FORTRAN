@@ -15,7 +15,8 @@ module module_linear_solvers
   use module_fields, only: flow_fields_t
   use module_mpi_comm, only: global_dot_product, global_norm2, global_sum, sync_cell_scalar, sync_u, sync_v
   use module_navier_stokes, only: navier_stokes_t, is_u_face_in_obstacle, is_v_face_in_obstacle, &
-                                  get_u_obstacle_perm, get_v_obstacle_perm
+                                  get_u_obstacle_perm, get_v_obstacle_perm, apply_Fuv_2d, apply_Np_2d
+  use module_multigrid_2d, only: mg_vcycle_2d, rb_gs_5pt_2d
   use, intrinsic :: ieee_arithmetic, only: ieee_is_nan, ieee_is_finite
   implicit none
   private
@@ -46,9 +47,9 @@ contains
   !-----------------------------------------------------------------------------
   ! Application du préconditionneur : dst = P^{-1} src
   !-----------------------------------------------------------------------------
-  subroutine apply_preconditioner(ns, mesh, cfg, src, dst)
+  subroutine apply_preconditioner(ns, mesh, cfg, src, dst, fields_opt, dt_opt)
     ! Déclaration de variable locale / paramètre de calcul
-    type(navier_stokes_t), intent(in) :: ns
+    type(navier_stokes_t), intent(inout) :: ns
     ! Déclaration de variable locale / paramètre de calcul
     type(mesh_2d_t), intent(in)        :: mesh
     ! Déclaration de variable locale / paramètre de calcul
@@ -57,16 +58,19 @@ contains
     real(dp), intent(in)              :: src(:)
     ! Déclaration de variable locale / paramètre de calcul
     real(dp), intent(out)             :: dst(:)
+    type(flow_fields_t), intent(in), optional :: fields_opt
+    real(dp),            intent(in), optional :: dt_opt
 
     ! Déclaration de variable locale / paramètre de calcul
     integer :: i, j, dof, nu, nv, np, n, nx, ny, u_nx, v_ny, sweep
     ! Déclaration de variable locale / paramètre de calcul
-    real(dp) :: d, val, grad_p, mean_rp, sum_loc, w_schur
+    real(dp) :: d, val, grad_p, mean_rp, sum_loc, w_schur, dt_safe, dvol, c_time
     ! Déclaration de variable locale / paramètre de calcul
-    logical :: is_wall, need_sync
+    logical :: is_wall, need_sync, is_pcd, is_gmg, use_mg_vel
     ! Déclaration de variable locale / paramètre de calcul
     real(dp), allocatable :: rp_2d(:, :), zp_2d(:, :), ru_2d(:, :), rv_2d(:, :)
-    real(dp), allocatable :: rhs_u(:), rhs_v(:)
+    real(dp), allocatable :: rhs_u(:), rhs_v(:), pcd_tmp(:, :), pcd_rhs(:, :), rp_visc(:, :), b_mg(:, :)
+    real(dp), allocatable :: s_flat(:)
 
     ! Affectation et calcul numérique
     n = ns%n_owned_total
@@ -135,7 +139,8 @@ contains
         end do
       end if
 
-    case (PRECOND_SSOR, PRECOND_BLOCK_TRIANGULAR)
+    case (PRECOND_SSOR, PRECOND_RB_SSOR, PRECOND_BLOCK_TRIANGULAR, &
+          PRECOND_BT_SBP_GMG, PRECOND_BT_PCD_GMG, PRECOND_BT_PCD)
       nx = mesh%nx_local
       ny = mesh%ny_local
       u_nx = nx
@@ -144,13 +149,23 @@ contains
       if (mesh%is_boundary_top) v_ny = v_ny + 1
       need_sync = (mesh%size > 1) .or. (.not. mesh%is_boundary_left) .or. (.not. mesh%is_boundary_right) .or. &
                   (.not. mesh%is_boundary_bottom) .or. (.not. mesh%is_boundary_top)
+      dvol = mesh%dx * mesh%dy
+      dt_safe = 1.0_dp
+      if (present(dt_opt)) then
+        if (dt_opt > 1.0e-30_dp) dt_safe = dt_opt
+      end if
 
-      if (cfg%precond_type == PRECOND_SSOR) then
+      if (cfg%precond_type == PRECOND_SSOR .or. cfg%precond_type == PRECOND_RB_SSOR) then
         allocate(rhs_u(nu), rhs_v(nv), ru_2d(0:nx+1, 0:ny+1), rv_2d(0:nx+1, 0:ny+1))
         rhs_u(1:nu) = src(1:nu)
         rhs_v(1:nv) = src(nu + 1 : nu + nv)
-        call ssor_solve_u(ns, mesh, u_nx, ny, rhs_u, ru_2d, 2, 1.0_dp, need_sync)
-        call ssor_solve_v(ns, mesh, nx, v_ny, rhs_v, rv_2d, 2, 1.0_dp, need_sync)
+        if (cfg%precond_type == PRECOND_RB_SSOR) then
+          call rb_gs_5pt_2d(mesh, u_nx, ny, ns%u_aW, ns%u_aE, ns%u_aS, ns%u_aN, ns%u_aP, rhs_u, ru_2d, 2, 1.0_dp, need_sync)
+          call rb_gs_5pt_2d(mesh, nx, v_ny, ns%v_aW, ns%v_aE, ns%v_aS, ns%v_aN, ns%v_aP, rhs_v, rv_2d, 2, 1.0_dp, need_sync)
+        else
+          call ssor_solve_u(ns, mesh, u_nx, ny, rhs_u, ru_2d, 2, 1.0_dp, need_sync)
+          call ssor_solve_v(ns, mesh, nx, v_ny, rhs_v, rv_2d, 2, 1.0_dp, need_sync)
+        end if
         do j = 1, ny
           do i = 1, u_nx
             dst((j - 1) * u_nx + i) = ru_2d(i, j)
@@ -168,7 +183,16 @@ contains
               zp_2d(i, j) = src(nu + nv + (j - 1) * nx + i)
             end do
           end do
-          call ssor_solve_p(ns, mesh, nx, ny, zp_2d, rp_2d, 2, 1.0_dp, need_sync)
+          if (cfg%precond_type == PRECOND_RB_SSOR) then
+            allocate(s_flat(np))
+            s_flat = reshape(zp_2d, [np])
+            call rb_gs_5pt_2d(mesh, nx, ny, reshape(ns%schur_aW, [np]), reshape(ns%schur_aE, [np]), &
+                              reshape(ns%schur_aS, [np]), reshape(ns%schur_aN, [np]), reshape(ns%schur_aP, [np]), &
+                              s_flat, rp_2d, 2, 1.0_dp, need_sync)
+            deallocate(s_flat)
+          else
+            call ssor_solve_p(ns, mesh, nx, ny, zp_2d, rp_2d, 2, 1.0_dp, need_sync)
+          end if
           do j = 1, ny
             do i = 1, nx
               dst(nu + nv + (j - 1) * nx + i) = rp_2d(i, j)
@@ -179,16 +203,60 @@ contains
         deallocate(rhs_u, rhs_v, ru_2d, rv_2d)
 
       else if (cfg%solver_type == SOLVER_MONOLITHIC) then
+        is_pcd = (cfg%precond_type == PRECOND_BT_PCD .or. cfg%precond_type == PRECOND_BT_PCD_GMG)
+        is_gmg = (cfg%precond_type == PRECOND_BT_SBP_GMG .or. cfg%precond_type == PRECOND_BT_PCD_GMG)
+        use_mg_vel = is_gmg .and. ns%u_mg%is_init .and. ns%v_mg%is_init
+
         allocate(rp_2d(0:nx+1, 0:ny+1), zp_2d(nx, ny))
+        rp_2d = 0.0_dp
         do j = 1, ny
           do i = 1, nx
             zp_2d(i, j) = src(nu + nv + (j - 1) * nx + i)
           end do
         end do
 
-        ! 1. Résolution parallèle MPI du complément de Schur S * r_p = z_p (12 balayages SSOR)
-        w_schur = 1.25_dp
-        call ssor_solve_p(ns, mesh, nx, ny, zp_2d, rp_2d, 12, w_schur, need_sync)
+        ! 1. Inversion approchée du complément de Schur pression S_p^{-1}
+        if (is_pcd .and. (.not. cfg%compressible) .and. present(fields_opt)) then
+          allocate(pcd_tmp(0:nx+1, 0:ny+1), pcd_rhs(nx, ny), rp_visc(nx, ny))
+          pcd_tmp = 0.0_dp
+          c_time = merge(1.5_dp, 1.0_dp, cfg%time_scheme == TIME_SCHEME_GEAR .and. fields_opt%has_nm1)
+          do j = 1, ny
+            do i = 1, nx
+              pcd_tmp(i, j) = zp_2d(i, j) / dvol
+              rp_visc(i, j) = (fields_opt%mu(i, j) / dvol) * zp_2d(i, j)
+            end do
+          end do
+          if (need_sync) call sync_cell_scalar(mesh, pcd_tmp)
+          if (mesh%is_boundary_left)   pcd_tmp(0,    0:ny+1) = pcd_tmp(1,  0:ny+1)
+          if (mesh%is_boundary_right)  pcd_tmp(nx+1, 0:ny+1) = pcd_tmp(nx, 0:ny+1)
+          if (mesh%is_boundary_bottom) pcd_tmp(0:nx+1, 0)    = pcd_tmp(0:nx+1, 1)
+          if (mesh%is_boundary_top)    pcd_tmp(0:nx+1, ny+1) = pcd_tmp(0:nx+1, ny)
+
+          if (cfg%enable_convection) then
+            call apply_Np_2d(mesh, fields_opt, pcd_tmp, pcd_rhs)
+          else
+            pcd_rhs = 0.0_dp
+          end if
+          pcd_rhs = pcd_rhs + (c_time / dt_safe) * zp_2d
+
+          if (cfg%precond_type == PRECOND_BT_PCD_GMG .and. ns%pcd_mg%is_init) then
+            call mg_vcycle_2d(ns%pcd_mg, pcd_rhs, rp_2d, n_cycles=1, zero_init=.true.)
+          else
+            allocate(s_flat(np))
+            s_flat = reshape(pcd_rhs, [np])
+            call rb_gs_5pt_2d(mesh, nx, ny, reshape(ns%pcd_aW, [np]), reshape(ns%pcd_aE, [np]), &
+                              reshape(ns%pcd_aS, [np]), reshape(ns%pcd_aN, [np]), reshape(ns%pcd_aP, [np]), &
+                              s_flat, rp_2d, 8, 1.15_dp, need_sync)
+            deallocate(s_flat)
+          end if
+          rp_2d(1:nx, 1:ny) = rp_2d(1:nx, 1:ny) + rp_visc(1:nx, 1:ny)
+          deallocate(pcd_tmp, pcd_rhs, rp_visc)
+        else if (is_gmg .and. ns%schur_mg%is_init) then
+          call mg_vcycle_2d(ns%schur_mg, zp_2d, rp_2d, n_cycles=1, zero_init=.true.)
+        else
+          w_schur = 1.25_dp
+          call ssor_solve_p(ns, mesh, nx, ny, zp_2d, rp_2d, 12, w_schur, need_sync)
+        end if
 
         ! Élimination GLOBALE du mode constant de pression + sync halos pour G * r_p
         if (.not. cfg%compressible) then
@@ -198,8 +266,10 @@ contains
         end if
         if (need_sync) call sync_cell_scalar(mesh, rp_2d)
 
-        ! 2. Second membre pour vitesse u : rhs_u = zu - G_u * rp
-        allocate(rhs_u(nu), ru_2d(0:nx+1, 0:ny+1))
+        ! 2. Second membres corrigés : rhs_u = zu - G_u * rp, rhs_v = zv - G_v * rp
+        allocate(rhs_u(nu), rhs_v(nv), ru_2d(0:nx+1, 0:ny+1), rv_2d(0:nx+1, 0:ny+1))
+        ru_2d = 0.0_dp
+        rv_2d = 0.0_dp
         do j = 1, ny
           do i = 1, u_nx
             dof = (j - 1) * u_nx + i
@@ -215,23 +285,11 @@ contains
           end do
         end do
 
-        call ssor_solve_u(ns, mesh, u_nx, ny, rhs_u, ru_2d, 4, 1.0_dp, need_sync)
-        do j = 1, ny
-          do i = 1, u_nx
-            dst((j - 1) * u_nx + i) = ru_2d(i, j)
-          end do
-        end do
-        deallocate(rhs_u, ru_2d)
-
-        ! 3. Second membre pour vitesse v : rhs_v = zv - G_v * rp
-        allocate(rhs_v(nv), rv_2d(0:nx+1, 0:ny+1))
         do j = 1, v_ny
           do i = 1, nx
             dof = (j - 1) * nx + i
-            is_wall = (j == 1 .and. mesh%is_boundary_bottom .and. &
-                       (cfg%bc_bottom%btype == BC_DIRICHLET .or. cfg%bc_bottom%btype == BC_FREESLIP)) .or. &
-                      (j == v_ny .and. mesh%is_boundary_top .and. &
-                       (cfg%bc_top%btype == BC_DIRICHLET .or. cfg%bc_top%btype == BC_FREESLIP)) .or. &
+            is_wall = (j == 1 .and. mesh%is_boundary_bottom) .or. &
+                      (j == v_ny .and. mesh%is_boundary_top) .or. &
                       (is_v_face_in_obstacle(mesh, cfg, i, j) .and. get_v_obstacle_perm(mesh, cfg, i, j) <= 1.0e-12_dp)
             if (is_wall) then
               rhs_v(dof) = src(nu + dof)
@@ -242,21 +300,89 @@ contains
           end do
         end do
 
-        call ssor_solve_v(ns, mesh, nx, v_ny, rhs_v, rv_2d, 4, 1.0_dp, need_sync)
+        ! 3. Remontée Block Gauss-Seidel supérieure (El Ouafa C&F 2023 Alg. 2) :
+        !    3a. Résolution F_vv * r_v = rhs_v
+        if (use_mg_vel) then
+          allocate(b_mg(nx, ny))
+          b_mg = reshape(rhs_v(1 : nx * ny), [nx, ny])
+          if (mesh%is_boundary_top) then
+            do i = 1, nx
+              dof = ny * nx + i
+              val = rhs_v(dof) / max(1.0e-30_dp, ns%v_aP(dof))
+              if (cfg%bc_top%btype == BC_NEUMANN) then
+                b_mg(i, ny) = b_mg(i, ny) + ns%v_aN((ny - 1) * nx + i) * val
+              else
+                rv_2d(i, ny + 1) = val
+                b_mg(i, ny) = b_mg(i, ny) + ns%v_aN((ny - 1) * nx + i) * val
+              end if
+            end do
+          end if
+          call mg_vcycle_2d(ns%v_mg, b_mg, rv_2d, n_cycles=1, zero_init=.true.)
+          if (mesh%is_boundary_top .and. cfg%bc_top%btype == BC_NEUMANN) then
+            do i = 1, nx
+              dof = ny * nx + i
+              rv_2d(i, ny + 1) = rv_2d(i, ny) + rhs_v(dof) / max(1.0e-30_dp, ns%v_aP(dof))
+            end do
+          end if
+          deallocate(b_mg)
+        else
+          call ssor_solve_v(ns, mesh, nx, v_ny, rhs_v, rv_2d, 4, 1.0_dp, need_sync)
+        end if
+
+        !    3b. Couplage BGS supérieur : rhs_u -= F_uv * r_v
+        if (present(fields_opt)) then
+          if (need_sync) call sync_v(mesh, rv_2d)
+          call apply_Fuv_2d(mesh, cfg, fields_opt, rv_2d, rhs_u)
+        end if
+
+        !    3c. Résolution F_uu * r_u = rhs_u
+        if (use_mg_vel) then
+          allocate(b_mg(nx, ny))
+          do j = 1, ny
+            do i = 1, nx
+              b_mg(i, j) = rhs_u((j - 1) * u_nx + i)
+            end do
+          end do
+          if (mesh%is_boundary_right) then
+            do j = 1, ny
+              dof = (j - 1) * u_nx + nx + 1
+              val = rhs_u(dof) / max(1.0e-30_dp, ns%u_aP(dof))
+              if (cfg%bc_right%btype == BC_NEUMANN) then
+                b_mg(nx, j) = b_mg(nx, j) + ns%u_aE((j - 1) * u_nx + nx) * val
+              else
+                ru_2d(nx + 1, j) = val
+                b_mg(nx, j) = b_mg(nx, j) + ns%u_aE((j - 1) * u_nx + nx) * val
+              end if
+            end do
+          end if
+          call mg_vcycle_2d(ns%u_mg, b_mg, ru_2d, n_cycles=1, zero_init=.true.)
+          if (mesh%is_boundary_right .and. cfg%bc_right%btype == BC_NEUMANN) then
+            do j = 1, ny
+              dof = (j - 1) * u_nx + nx + 1
+              ru_2d(nx + 1, j) = ru_2d(nx, j) + rhs_u(dof) / max(1.0e-30_dp, ns%u_aP(dof))
+            end do
+          end if
+          deallocate(b_mg)
+        else
+          call ssor_solve_u(ns, mesh, u_nx, ny, rhs_u, ru_2d, 4, 1.0_dp, need_sync)
+        end if
+
+        do j = 1, ny
+          do i = 1, u_nx
+            dst((j - 1) * u_nx + i) = ru_2d(i, j)
+          end do
+        end do
         do j = 1, v_ny
           do i = 1, nx
             dst(nu + (j - 1) * nx + i) = rv_2d(i, j)
           end do
         end do
-        deallocate(rhs_v, rv_2d)
-
-        ! 4. Pression
         do j = 1, ny
           do i = 1, nx
             dst(nu + nv + (j - 1) * nx + i) = rp_2d(i, j)
           end do
         end do
-        deallocate(rp_2d, zp_2d)
+        deallocate(rhs_u, rhs_v, ru_2d, rv_2d, rp_2d, zp_2d)
 
       else
         ! Mode Lagrangien augmenté : lissage parallèle sur Fu et Fv
@@ -279,29 +405,34 @@ contains
       end if
 
     case (PRECOND_ILU0)
-      ! Factorisation incomplète locale ILU(0) (inversion diagonale découplée sur maillage MAC)
-      do i = 1, nu
-        if (allocated(ns%diag_u) .and. abs(ns%diag_u(i)) > 1.0e-15_dp) then
-          dst(i) = src(i) / ns%diag_u(i)
-        else
-          dst(i) = src(i)
-        end if
-      end do
-      do i = 1, nv
-        if (allocated(ns%diag_v) .and. abs(ns%diag_v(i)) > 1.0e-15_dp) then
-          dst(nu + i) = src(nu + i) / ns%diag_v(i)
-        else
-          dst(nu + i) = src(nu + i)
-        end if
-      end do
-      if (cfg%solver_type == SOLVER_MONOLITHIC) then
-        do i = 1, np
-          if (allocated(ns%diag_p) .and. abs(ns%diag_p(i)) > 1.0e-15_dp) then
-            dst(nu + nv + i) = src(nu + nv + i) / ns%diag_p(i)
+      ! Factorisation incomplète locale ILU(0) 5-points sans remplissage sur Fuu, Fvv, Schur
+      nx = mesh%nx_local
+      ny = mesh%ny_local
+      u_nx = nx
+      if (mesh%is_boundary_right) u_nx = u_nx + 1
+      v_ny = ny
+      if (mesh%is_boundary_top) v_ny = v_ny + 1
+      if (allocated(ns%u_ilu_inv) .and. allocated(ns%v_ilu_inv)) then
+        call solve_5pt_ilu0_1d(u_nx, ny, ns%u_aW, ns%u_aS, ns%u_aN, ns%u_aE, ns%u_ilu_inv, &
+                               src(1:nu), dst(1:nu))
+        call solve_5pt_ilu0_1d(nx, v_ny, ns%v_aW, ns%v_aS, ns%v_aN, ns%v_aE, ns%v_ilu_inv, &
+                               src(nu + 1 : nu + nv), dst(nu + 1 : nu + nv))
+        if (cfg%solver_type == SOLVER_MONOLITHIC) then
+          if (allocated(ns%schur_ilu_inv) .and. allocated(ns%schur_aP)) then
+            call solve_5pt_ilu0_2d(nx, ny, ns%schur_aW, ns%schur_aS, ns%schur_aN, ns%schur_aE, &
+                                   ns%schur_ilu_inv, src(nu + nv + 1 : nu + nv + np), dst(nu + nv + 1 : nu + nv + np))
           else
-            dst(nu + nv + i) = src(nu + nv + i)
+            do i = 1, np
+              if (allocated(ns%diag_p) .and. abs(ns%diag_p(i)) > 1.0e-15_dp) then
+                dst(nu + nv + i) = src(nu + nv + i) / ns%diag_p(i)
+              else
+                dst(nu + nv + i) = src(nu + nv + i)
+              end if
+            end do
           end if
-        end do
+        end if
+      else
+        dst(1:n) = src(1:n)
       end if
 
     case (PRECOND_CUSTOM)
@@ -323,7 +454,7 @@ contains
   !-----------------------------------------------------------------------------
   subroutine apply_PA(ns, mesh, cfg, fields_old, dt, src, dst)
     ! Déclaration de variable locale / paramètre de calcul
-    type(navier_stokes_t), intent(in) :: ns
+    type(navier_stokes_t), intent(inout) :: ns
     ! Déclaration de variable locale / paramètre de calcul
     type(mesh_2d_t), intent(in)        :: mesh
     ! Déclaration de variable locale / paramètre de calcul
@@ -350,7 +481,7 @@ contains
     ! Appel de sous-programme modulaire
     call ns%apply_system_matrix(mesh, cfg, fields_old, dt, src, tmp)
     ! Appel de sous-programme modulaire
-    call apply_preconditioner(ns, mesh, cfg, tmp, dst)
+    call apply_preconditioner(ns, mesh, cfg, tmp, dst, fields_old, dt)
 
     ! Libération de la mémoire allouée
     deallocate(tmp)
@@ -361,7 +492,7 @@ contains
   !-----------------------------------------------------------------------------
   subroutine solve_bicgstab2(ns, mesh, cfg, fields_old, dt, b, x, iters)
     ! Déclaration de variable locale / paramètre de calcul
-    type(navier_stokes_t), intent(in) :: ns
+    type(navier_stokes_t), intent(inout) :: ns
     ! Déclaration de variable locale / paramètre de calcul
     type(mesh_2d_t), intent(in)        :: mesh
     ! Déclaration de variable locale / paramètre de calcul
@@ -419,7 +550,7 @@ contains
     r2 = 0.0_dp
 
     ! Second membre préconditionné b_hat = P^{-1} b
-    call apply_preconditioner(ns, mesh, cfg, b, b_hat)
+    call apply_preconditioner(ns, mesh, cfg, b, b_hat, fields_old, dt)
 
     ! Résidu initial r0 = b_hat - P^{-1} A x0
     call apply_PA(ns, mesh, cfg, fields_old, dt, x, r0)
@@ -584,7 +715,7 @@ contains
   !-----------------------------------------------------------------------------
   subroutine solve_bicgstab(ns, mesh, cfg, fields_old, dt, b, x, iters)
     ! Déclaration de variable locale / paramètre de calcul
-    type(navier_stokes_t), intent(in) :: ns
+    type(navier_stokes_t), intent(inout) :: ns
     ! Déclaration de variable locale / paramètre de calcul
     type(mesh_2d_t), intent(in)        :: mesh
     ! Déclaration de variable locale / paramètre de calcul
@@ -620,7 +751,7 @@ contains
     allocate(b_hat(n), r(n), r_tilde(n), p(n), v(n), s(n), t(n))
 
     ! Appel de sous-programme modulaire
-    call apply_preconditioner(ns, mesh, cfg, b, b_hat)
+    call apply_preconditioner(ns, mesh, cfg, b, b_hat, fields_old, dt)
     ! Appel de sous-programme modulaire
     call apply_PA(ns, mesh, cfg, fields_old, dt, x, r)
     ! Affectation et calcul numérique
@@ -735,7 +866,7 @@ contains
   !-----------------------------------------------------------------------------
   subroutine solve_cg(ns, mesh, cfg, fields_old, dt, b, x, iters)
     ! Déclaration de variable locale / paramètre de calcul
-    type(navier_stokes_t), intent(in) :: ns
+    type(navier_stokes_t), intent(inout) :: ns
     ! Déclaration de variable locale / paramètre de calcul
     type(mesh_2d_t), intent(in)        :: mesh
     ! Déclaration de variable locale / paramètre de calcul
@@ -788,7 +919,7 @@ contains
     end if
 
     ! Appel de sous-programme modulaire
-    call apply_preconditioner(ns, mesh, cfg, r, z)
+    call apply_preconditioner(ns, mesh, cfg, r, z, fields_old, dt)
     ! Actualisation de la pression statique au centre de la maille
     p(1:n) = z(1:n)
     ! Affectation et calcul numérique
@@ -822,7 +953,7 @@ contains
       end if
 
       ! Appel de sous-programme modulaire
-      call apply_preconditioner(ns, mesh, cfg, r, z)
+      call apply_preconditioner(ns, mesh, cfg, r, z, fields_old, dt)
       ! Affectation et calcul numérique
       rz_new = global_dot_product(mesh, r, z, n)
       ! Affectation et calcul numérique
@@ -843,7 +974,7 @@ contains
   !-----------------------------------------------------------------------------
   subroutine solve_gmres(ns, mesh, cfg, fields_old, dt, b, x, iters)
     ! Déclaration de variable locale / paramètre de calcul
-    type(navier_stokes_t), intent(in) :: ns
+    type(navier_stokes_t), intent(inout) :: ns
     ! Déclaration de variable locale / paramètre de calcul
     type(mesh_2d_t), intent(in)        :: mesh
     ! Déclaration de variable locale / paramètre de calcul
@@ -885,7 +1016,7 @@ contains
     allocate(V(n, m + 1), H(m + 1, m), c_rot(m), s_rot(m))
 
     ! Appel de sous-programme modulaire
-    call apply_preconditioner(ns, mesh, cfg, b, b_hat)
+    call apply_preconditioner(ns, mesh, cfg, b, b_hat, fields_old, dt)
 
     ! Affectation et calcul numérique
     total_iters = 0
@@ -1039,7 +1170,7 @@ contains
   ! Repose sur la tridiagonalisation de Lanczos et les rotations de Givens
   !-----------------------------------------------------------------------------
   subroutine solve_minres(ns, mesh, cfg, fields_old, dt, b, x, iters)
-    type(navier_stokes_t), intent(in) :: ns
+    type(navier_stokes_t), intent(inout) :: ns
     type(mesh_2d_t), intent(in)        :: mesh
     type(config_t), intent(in)         :: cfg
     type(flow_fields_t), intent(in)    :: fields_old
@@ -1066,7 +1197,7 @@ contains
 
     ! Calcul du résidu préconditionné initial : r = P^{-1} b - P^{-1} A x
     call apply_PA(ns, mesh, cfg, fields_old, dt, x, r)
-    call apply_preconditioner(ns, mesh, cfg, b, b_hat)
+    call apply_preconditioner(ns, mesh, cfg, b, b_hat, fields_old, dt)
     do i = 1, n
       r(i) = b_hat(i) - r(i)
     end do
@@ -1167,7 +1298,7 @@ contains
   !-----------------------------------------------------------------------------
   subroutine solve_linear_system(ns, mesh, cfg, fields_old, dt, b, x, iters)
     ! Déclaration de variable locale / paramètre de calcul
-    type(navier_stokes_t), intent(in) :: ns
+    type(navier_stokes_t), intent(inout) :: ns
     ! Déclaration de variable locale / paramètre de calcul
     type(mesh_2d_t), intent(in)        :: mesh
     ! Déclaration de variable locale / paramètre de calcul
@@ -1403,5 +1534,59 @@ contains
       end do
     end do
   end subroutine ssor_solve_v
+
+  subroutine solve_5pt_ilu0_1d(nx_l, ny_l, aW, aS, aN, aE, ilu_inv, rhs, sol)
+    integer,  intent(in)  :: nx_l, ny_l
+    real(dp), intent(in)  :: aW(:), aS(:), aN(:), aE(:), ilu_inv(:), rhs(:)
+    real(dp), intent(out) :: sol(:)
+    integer  :: i, j, dof
+    real(dp) :: s
+
+    do j = 1, ny_l
+      do i = 1, nx_l
+        dof = (j - 1) * nx_l + i
+        s = rhs(dof)
+        if (j > 1) s = s + aS(dof) * ilu_inv(dof - nx_l) * sol(dof - nx_l)
+        if (i > 1) s = s + aW(dof) * ilu_inv(dof - 1)    * sol(dof - 1)
+        sol(dof) = s
+      end do
+    end do
+    do j = ny_l, 1, -1
+      do i = nx_l, 1, -1
+        dof = (j - 1) * nx_l + i
+        s = sol(dof)
+        if (i < nx_l) s = s + aE(dof) * sol(dof + 1)
+        if (j < ny_l) s = s + aN(dof) * sol(dof + nx_l)
+        sol(dof) = s * ilu_inv(dof)
+      end do
+    end do
+  end subroutine solve_5pt_ilu0_1d
+
+  subroutine solve_5pt_ilu0_2d(nx_l, ny_l, aW, aS, aN, aE, ilu_inv, rhs, sol)
+    integer,  intent(in)  :: nx_l, ny_l
+    real(dp), intent(in)  :: aW(:, :), aS(:, :), aN(:, :), aE(:, :), ilu_inv(:), rhs(:)
+    real(dp), intent(out) :: sol(:)
+    integer  :: i, j, dof
+    real(dp) :: s
+
+    do j = 1, ny_l
+      do i = 1, nx_l
+        dof = (j - 1) * nx_l + i
+        s = rhs(dof)
+        if (j > 1) s = s + aS(i, j) * ilu_inv(dof - nx_l) * sol(dof - nx_l)
+        if (i > 1) s = s + aW(i, j) * ilu_inv(dof - 1)    * sol(dof - 1)
+        sol(dof) = s
+      end do
+    end do
+    do j = ny_l, 1, -1
+      do i = nx_l, 1, -1
+        dof = (j - 1) * nx_l + i
+        s = sol(dof)
+        if (i < nx_l) s = s + aE(i, j) * sol(dof + 1)
+        if (j < ny_l) s = s + aN(i, j) * sol(dof + nx_l)
+        sol(dof) = s * ilu_inv(dof)
+      end do
+    end do
+  end subroutine solve_5pt_ilu0_2d
 
 end module module_linear_solvers

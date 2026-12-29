@@ -17,6 +17,7 @@ module module_navier_stokes
   use module_fields
   use module_mpi_comm
   use module_eos, only: eos_compute_temperature, eos_compute_beta_thermal
+  use module_multigrid_2d, only: mg_2d_t, mg_init_2d, mg_update_operator_2d, mg_destroy_2d
   implicit none
   private
 
@@ -24,6 +25,7 @@ module module_navier_stokes
   public :: is_u_face_in_obstacle, is_v_face_in_obstacle
   public :: get_u_obstacle_perm, get_v_obstacle_perm
   public :: get_cell_brinkman_inv_perm, get_u_brinkman_coeff, get_v_brinkman_coeff
+  public :: apply_Fuv_2d, apply_Np_2d
 
   type :: navier_stokes_t
     ! Déclaration de variable locale / paramètre de calcul
@@ -52,6 +54,12 @@ module module_navier_stokes
     ! Stencils 5-points pour blocs vitesse Fu et Fv (M. El Ouafa 2022/2023)
     real(dp), allocatable :: u_aE(:), u_aW(:), u_aN(:), u_aS(:), u_aP(:)
     real(dp), allocatable :: v_aE(:), v_aW(:), v_aN(:), v_aS(:), v_aP(:)
+
+    ! Opérateur PCD A_p^(1/rho) (El Ouafa C&F 2023 Éq. 20) et buffers Multigrille 2D
+    real(dp), allocatable :: pcd_aE(:, :), pcd_aW(:, :), pcd_aN(:, :), pcd_aS(:, :), pcd_aP(:, :)
+    real(dp), allocatable :: mg_aE(:, :),  mg_aW(:, :),  mg_aN(:, :),  mg_aS(:, :),  mg_aP(:, :)
+    type(mg_2d_t)         :: schur_mg, pcd_mg, u_mg, v_mg
+    real(dp), allocatable :: u_ilu_inv(:), v_ilu_inv(:), schur_ilu_inv(:)
   contains
     ! Affectation et calcul numérique
     procedure :: init => ns_init
@@ -312,6 +320,19 @@ contains
     if (allocated(this%v_aN)) deallocate(this%v_aN)
     if (allocated(this%v_aS)) deallocate(this%v_aS)
     if (allocated(this%v_aP)) deallocate(this%v_aP)
+    if (allocated(this%pcd_aE)) deallocate(this%pcd_aE)
+    if (allocated(this%pcd_aW)) deallocate(this%pcd_aW)
+    if (allocated(this%pcd_aN)) deallocate(this%pcd_aN)
+    if (allocated(this%pcd_aS)) deallocate(this%pcd_aS)
+    if (allocated(this%pcd_aP)) deallocate(this%pcd_aP)
+    if (allocated(this%mg_aE)) deallocate(this%mg_aE)
+    if (allocated(this%mg_aW)) deallocate(this%mg_aW)
+    if (allocated(this%mg_aN)) deallocate(this%mg_aN)
+    if (allocated(this%mg_aS)) deallocate(this%mg_aS)
+    if (allocated(this%mg_aP)) deallocate(this%mg_aP)
+    if (allocated(this%u_ilu_inv)) deallocate(this%u_ilu_inv)
+    if (allocated(this%v_ilu_inv)) deallocate(this%v_ilu_inv)
+    if (allocated(this%schur_ilu_inv)) deallocate(this%schur_ilu_inv)
 
     ! Allocation dynamique de tableau contigu en mémoire
     allocate(this%diag_u(this%n_owned_u))
@@ -324,12 +345,26 @@ contains
     allocate(this%schur_aS(mesh%nx_local, mesh%ny_local))
     allocate(this%schur_aP(mesh%nx_local, mesh%ny_local))
 
+    allocate(this%pcd_aE(mesh%nx_local, mesh%ny_local), source=0.0_dp)
+    allocate(this%pcd_aW(mesh%nx_local, mesh%ny_local), source=0.0_dp)
+    allocate(this%pcd_aN(mesh%nx_local, mesh%ny_local), source=0.0_dp)
+    allocate(this%pcd_aS(mesh%nx_local, mesh%ny_local), source=0.0_dp)
+    allocate(this%pcd_aP(mesh%nx_local, mesh%ny_local), source=1.0_dp)
+    allocate(this%mg_aE(mesh%nx_local, mesh%ny_local),  source=0.0_dp)
+    allocate(this%mg_aW(mesh%nx_local, mesh%ny_local),  source=0.0_dp)
+    allocate(this%mg_aN(mesh%nx_local, mesh%ny_local),  source=0.0_dp)
+    allocate(this%mg_aS(mesh%nx_local, mesh%ny_local),  source=0.0_dp)
+    allocate(this%mg_aP(mesh%nx_local, mesh%ny_local),  source=1.0_dp)
+
     allocate(this%u_aE(this%n_owned_u), this%u_aW(this%n_owned_u), &
              this%u_aN(this%n_owned_u), this%u_aS(this%n_owned_u), &
              this%u_aP(this%n_owned_u))
     allocate(this%v_aE(this%n_owned_v), this%v_aW(this%n_owned_v), &
              this%v_aN(this%n_owned_v), this%v_aS(this%n_owned_v), &
              this%v_aP(this%n_owned_v))
+    allocate(this%u_ilu_inv(this%n_owned_u),     source=1.0_dp)
+    allocate(this%v_ilu_inv(this%n_owned_v),     source=1.0_dp)
+    allocate(this%schur_ilu_inv(this%n_owned_p), source=1.0_dp)
 
     ! Affectation et calcul numérique
     this%diag_u = 1.0_dp
@@ -344,6 +379,22 @@ contains
 
     this%u_aE = 0.0_dp; this%u_aW = 0.0_dp; this%u_aN = 0.0_dp; this%u_aS = 0.0_dp; this%u_aP = 1.0_dp
     this%v_aE = 0.0_dp; this%v_aW = 0.0_dp; this%v_aN = 0.0_dp; this%v_aS = 0.0_dp; this%v_aP = 1.0_dp
+
+    call mg_destroy_2d(this%schur_mg)
+    call mg_destroy_2d(this%pcd_mg)
+    call mg_destroy_2d(this%u_mg)
+    call mg_destroy_2d(this%v_mg)
+    if (cfg%solver_type == SOLVER_MONOLITHIC .and. &
+        (cfg%precond_type == PRECOND_BT_SBP_GMG .or. cfg%precond_type == PRECOND_BT_PCD_GMG)) then
+      call mg_init_2d(this%schur_mg, mesh, cfg%mg_max_levels, cfg%mg_nu_pre, cfg%mg_nu_post, &
+                      cfg%mg_coarse_sweeps, cfg%mg_omega, (.not. cfg%compressible))
+      if (cfg%precond_type == PRECOND_BT_PCD_GMG) then
+        call mg_init_2d(this%pcd_mg, mesh, cfg%mg_max_levels, cfg%mg_nu_pre, cfg%mg_nu_post, &
+                        cfg%mg_coarse_sweeps, cfg%mg_omega, (.not. cfg%compressible))
+      end if
+      call mg_init_2d(this%u_mg, mesh, cfg%mg_max_levels, 1, 1, 8, cfg%mg_omega, .false.)
+      call mg_init_2d(this%v_mg, mesh, cfg%mg_max_levels, 1, 1, 8, cfg%mg_omega, .false.)
+    end if
   end subroutine ns_init
 
   !-----------------------------------------------------------------------------
@@ -548,14 +599,16 @@ contains
     real(dp) :: div_val, diag_p_term
     real(dp) :: chi, u_c, v_c, dp_dx, dp_dy, dT_dx, dT_dy, beta_th, b1, b2, c_frac
     ! Déclaration de variable locale / paramètre de calcul
-    logical  :: is_wall_bot, is_wall_top, in_obs, is_solid_obs, has_ee, has_ww, has_nn, has_ss, use_conv, use_gear
+    logical  :: is_wall_bot, is_wall_top, in_obs, is_solid_obs, has_ee, has_ww, has_nn, has_ss, use_conv, use_gear, use_tens
     logical  :: r_has_l, r_has_r, r_has_b, r_has_t
     real(dp) :: phi_E, phi_W, phi_N, phi_S, q_ee, q_ww, q_nn, q_ss, perm_obs
+    real(dp) :: mu_rot_N, mu_sh_N, mu_rot_S, mu_sh_S, mu_rot_E, mu_sh_E, mu_rot_W, mu_sh_W
     real(dp), allocatable :: u_m1_y(:), u_p2_y(:), u_m1_x(:), u_p2_x(:)
     real(dp), allocatable :: v_m1_y(:), v_p2_y(:), v_m1_x(:), v_p2_x(:)
 
     use_conv = cfg%enable_convection .and. (.not. (cfg%compressible .and. cfg%enable_ssp_rk3_momentum))
     use_gear = (.not. cfg%enable_ssp_rk3_momentum) .and. (cfg%time_scheme == TIME_SCHEME_GEAR) .and. fields_old%has_nm1
+    use_tens = (cfg%viscous_model == VISCOUS_TENSORIAL) .and. allocated(fields_old%kappa_v) .and. allocated(fields_old%zeta_node)
     r_has_l = .false.; r_has_r = .false.; r_has_b = .false.; r_has_t = .false.
     if (use_conv .and. cfg%convective_scheme /= CONV_CENTERED .and. cfg%convective_scheme /= CONV_UPWIND) then
        allocate(u_m1_y(0:mesh%ny_local+1), u_p2_y(0:mesh%ny_local+1), u_m1_x(0:mesh%nx_local+1), u_p2_x(0:mesh%nx_local+1))
@@ -714,38 +767,47 @@ contains
           end if
         end if
 
-        ! Termes visqueux implicites d'ordre 2 (- 2/3*mu*div(u) si compressible)
-        mu_cell_E = fields_old%mu(i, j)
-        ! Calcul de la viscosité dynamique locale (harmonique aux nœuds)
-        mu_cell_W = fields_old%mu(i - 1, j)
-        ! Affectation et calcul numérique
-        diff_elong_E = 2.0_dp * mu_cell_E * (tf%u(i + 1, j) - tf%u(i, j)) / dx * dy
-        ! Affectation et calcul numérique
-        diff_elong_W = 2.0_dp * mu_cell_W * (tf%u(i, j) - tf%u(i - 1, j)) / dx * dy
-        if (cfg%compressible) then
-           diff_elong_E = diff_elong_E - (2.0_dp / 3.0_dp) * mu_cell_E * div_cell(i, j) * dy
-           diff_elong_W = diff_elong_W - (2.0_dp / 3.0_dp) * mu_cell_W * div_cell(i - 1, j) * dy
-        end if
-        ! Affectation et calcul numérique
-        val = val - (diff_elong_E - diff_elong_W)
-
-        ! Calcul de la viscosité dynamique locale (harmonique aux nœuds)
-        mu_node_N = fields_old%mu_node(i, j + 1)
-        ! Calcul de la viscosité dynamique locale (harmonique aux nœuds)
-        mu_node_S = fields_old%mu_node(i, j)
-
-        ! Affectation et calcul numérique
-        shear_N = mu_node_N * ((tf%u(i, j + 1) - tf%u(i, j)) / dy + &
-                               (tf%v(i, j + 1) - tf%v(i - 1, j + 1)) / dx) * dx
-        ! Affectation et calcul numérique
-        if (j == 1 .and. mesh%is_boundary_bottom .and. cfg%bc_bottom%btype == BC_DIRICHLET .and. &
-            has_bottom_rough_log_wall(cfg) .and. (.not. is_u_face_in_obstacle(mesh, cfg, i, j))) then
-          shear_S = bottom_rough_log_coeff(mesh, cfg, fields_old, i) * tf%u(i, j)
+        ! Termes visqueux implicites d'ordre 2 (Newtonien ou Tensoriel en 4 viscosités)
+        if (use_tens) then
+          diff_elong_E = (fields_old%kappa_v(i, j) * (tf%u(i + 1, j) - tf%u(i, j)) / dx + &
+                          fields_old%lambda_v(i, j) * div_cell(i, j)) * dy
+          diff_elong_W = (fields_old%kappa_v(i - 1, j) * (tf%u(i, j) - tf%u(i - 1, j)) / dx + &
+                          fields_old%lambda_v(i - 1, j) * div_cell(i - 1, j)) * dy
+          mu_rot_N = fields_old%eta_node(i, j + 1)
+          mu_sh_N  = fields_old%zeta_node(i, j + 1) - mu_rot_N
+          mu_rot_S = fields_old%eta_node(i, j)
+          mu_sh_S  = fields_old%zeta_node(i, j) - mu_rot_S
+          shear_N = (mu_sh_N * (tf%u(i, j + 1) - tf%u(i, j)) / dy + &
+                     mu_rot_N * (tf%v(i, j + 1) - tf%v(i - 1, j + 1)) / dx) * dx
+          if (j == 1 .and. mesh%is_boundary_bottom .and. cfg%bc_bottom%btype == BC_DIRICHLET .and. &
+              has_bottom_rough_log_wall(cfg) .and. (.not. is_u_face_in_obstacle(mesh, cfg, i, j))) then
+            shear_S = bottom_rough_log_coeff(mesh, cfg, fields_old, i) * tf%u(i, j)
+          else
+            shear_S = (mu_sh_S * (tf%u(i, j) - tf%u(i, j - 1)) / dy + &
+                       mu_rot_S * (tf%v(i, j) - tf%v(i - 1, j)) / dx) * dx
+          end if
         else
-          shear_S = mu_node_S * ((tf%u(i, j) - tf%u(i, j - 1)) / dy + &
-                                 (tf%v(i, j) - tf%v(i - 1, j)) / dx) * dx
+          mu_cell_E = fields_old%mu(i, j)
+          mu_cell_W = fields_old%mu(i - 1, j)
+          diff_elong_E = 2.0_dp * mu_cell_E * (tf%u(i + 1, j) - tf%u(i, j)) / dx * dy
+          diff_elong_W = 2.0_dp * mu_cell_W * (tf%u(i, j) - tf%u(i - 1, j)) / dx * dy
+          if (cfg%compressible) then
+             diff_elong_E = diff_elong_E - (2.0_dp / 3.0_dp) * mu_cell_E * div_cell(i, j) * dy
+             diff_elong_W = diff_elong_W - (2.0_dp / 3.0_dp) * mu_cell_W * div_cell(i - 1, j) * dy
+          end if
+          mu_node_N = fields_old%mu_node(i, j + 1)
+          mu_node_S = fields_old%mu_node(i, j)
+          shear_N = mu_node_N * ((tf%u(i, j + 1) - tf%u(i, j)) / dy + &
+                                 (tf%v(i, j + 1) - tf%v(i - 1, j + 1)) / dx) * dx
+          if (j == 1 .and. mesh%is_boundary_bottom .and. cfg%bc_bottom%btype == BC_DIRICHLET .and. &
+              has_bottom_rough_log_wall(cfg) .and. (.not. is_u_face_in_obstacle(mesh, cfg, i, j))) then
+            shear_S = bottom_rough_log_coeff(mesh, cfg, fields_old, i) * tf%u(i, j)
+          else
+            shear_S = mu_node_S * ((tf%u(i, j) - tf%u(i, j - 1)) / dy + &
+                                   (tf%v(i, j) - tf%v(i - 1, j)) / dx) * dx
+          end if
         end if
-        ! Affectation et calcul numérique
+        val = val - (diff_elong_E - diff_elong_W)
         val = val - (shear_N - shear_S)
 
         ! Lagrangien augmenté (adaptatif Éq. 15 : -d(r*div)/dx * dvol)
@@ -872,33 +934,36 @@ contains
           end if
         end if
 
-        ! Calcul de la viscosité dynamique locale (harmonique aux nœuds)
-        mu_cell_N = fields_old%mu(i, j)
-        ! Calcul de la viscosité dynamique locale (harmonique aux nœuds)
-        mu_cell_S = fields_old%mu(i, j - 1)
-        ! Affectation et calcul numérique
-        diff_elong_N = 2.0_dp * mu_cell_N * (tf%v(i, j + 1) - tf%v(i, j)) / dy * dx
-        ! Affectation et calcul numérique
-        diff_elong_S = 2.0_dp * mu_cell_S * (tf%v(i, j) - tf%v(i, j - 1)) / dy * dx
-        if (cfg%compressible) then
-           diff_elong_N = diff_elong_N - (2.0_dp / 3.0_dp) * mu_cell_N * div_cell(i, j) * dx
-           diff_elong_S = diff_elong_S - (2.0_dp / 3.0_dp) * mu_cell_S * div_cell(i, j - 1) * dx
+        if (use_tens) then
+          diff_elong_N = (fields_old%kappa_v(i, j) * (tf%v(i, j + 1) - tf%v(i, j)) / dy + &
+                          fields_old%lambda_v(i, j) * div_cell(i, j)) * dx
+          diff_elong_S = (fields_old%kappa_v(i, j - 1) * (tf%v(i, j) - tf%v(i, j - 1)) / dy + &
+                          fields_old%lambda_v(i, j - 1) * div_cell(i, j - 1)) * dx
+          mu_rot_E = fields_old%eta_node(i + 1, j)
+          mu_sh_E  = fields_old%zeta_node(i + 1, j) - mu_rot_E
+          mu_rot_W = fields_old%eta_node(i, j)
+          mu_sh_W  = fields_old%zeta_node(i, j) - mu_rot_W
+          shear_E = (mu_sh_E * (tf%v(i + 1, j) - tf%v(i, j)) / dx + &
+                     mu_rot_E * (tf%u(i + 1, j) - tf%u(i + 1, j - 1)) / dy) * dy
+          shear_W = (mu_sh_W * (tf%v(i, j) - tf%v(i - 1, j)) / dx + &
+                     mu_rot_W * (tf%u(i, j) - tf%u(i, j - 1)) / dy) * dy
+        else
+          mu_cell_N = fields_old%mu(i, j)
+          mu_cell_S = fields_old%mu(i, j - 1)
+          diff_elong_N = 2.0_dp * mu_cell_N * (tf%v(i, j + 1) - tf%v(i, j)) / dy * dx
+          diff_elong_S = 2.0_dp * mu_cell_S * (tf%v(i, j) - tf%v(i, j - 1)) / dy * dx
+          if (cfg%compressible) then
+             diff_elong_N = diff_elong_N - (2.0_dp / 3.0_dp) * mu_cell_N * div_cell(i, j) * dx
+             diff_elong_S = diff_elong_S - (2.0_dp / 3.0_dp) * mu_cell_S * div_cell(i, j - 1) * dx
+          end if
+          mu_node_E = fields_old%mu_node(i + 1, j)
+          mu_node_W = fields_old%mu_node(i, j)
+          shear_E = mu_node_E * ((tf%v(i + 1, j) - tf%v(i, j)) / dx + &
+                                 (tf%u(i + 1, j) - tf%u(i + 1, j - 1)) / dy) * dy
+          shear_W = mu_node_W * ((tf%v(i, j) - tf%v(i - 1, j)) / dx + &
+                                 (tf%u(i, j) - tf%u(i, j - 1)) / dy) * dy
         end if
-        ! Affectation et calcul numérique
         val = val - (diff_elong_N - diff_elong_S)
-
-        ! Calcul de la viscosité dynamique locale (harmonique aux nœuds)
-        mu_node_E = fields_old%mu_node(i + 1, j)
-        ! Calcul de la viscosité dynamique locale (harmonique aux nœuds)
-        mu_node_W = fields_old%mu_node(i, j)
-
-        ! Affectation et calcul numérique
-        shear_E = mu_node_E * ((tf%v(i + 1, j) - tf%v(i, j)) / dx + &
-                               (tf%u(i + 1, j) - tf%u(i + 1, j - 1)) / dy) * dy
-        ! Affectation et calcul numérique
-        shear_W = mu_node_W * ((tf%v(i, j) - tf%v(i - 1, j)) / dx + &
-                               (tf%u(i, j) - tf%u(i, j - 1)) / dy) * dy
-        ! Affectation et calcul numérique
         val = val - (shear_E - shear_W)
 
         ! Lagrangien augmenté (adaptatif Éq. 15 : -d(r*div)/dy * dvol)
@@ -1008,7 +1073,7 @@ contains
     real(dp) :: alpha_time, u_inertial, v_inertial, u_face, v_face, du_dx, du_dy, dv_dx, dv_dy
     ! Déclaration des variables pour l'injecteur JET_INLET (Cas 3.3 Fluids 2021)
     real(dp) :: xc_jet, half_w_jet
-    logical  :: use_conv, use_gear, use_caal_comp
+    logical  :: use_conv, use_gear, use_caal_comp, use_tens
     real(dp) :: chi, r_eff, uc, vc, dp_dx, dp_dy, dT_dx, dT_dy, beta_th, b1, b2, c_frac, s_val, T_prev
     real(dp), allocatable :: s_caal(:, :)
 
@@ -1021,6 +1086,7 @@ contains
 
     use_conv = cfg%enable_convection .and. (.not. (cfg%compressible .and. cfg%enable_ssp_rk3_momentum))
     use_gear = (.not. cfg%enable_ssp_rk3_momentum) .and. (cfg%time_scheme == TIME_SCHEME_GEAR) .and. fields%has_nm1
+    use_tens = (cfg%viscous_model == VISCOUS_TENSORIAL) .and. allocated(fields%zeta_node) .and. allocated(fields%eta_node)
     alpha_time = merge(1.5_dp, 1.0_dp, use_gear)
     use_caal_comp = (cfg%solver_type == SOLVER_CAAL .or. &
                      (cfg%compressible .and. (cfg%solver_type == SOLVER_AUGMENTED_LAGRANGIAN .or. &
@@ -1181,8 +1247,11 @@ contains
 
         ! Évaluation de la condition logique (cohérente avec l'extrapolation quadratique 3 points dans module_mpi_comm)
         if (j == mesh%ny_local .and. mesh%is_boundary_top .and. cfg%bc_top%btype == BC_DIRICHLET) then
-          ! Calcul de la viscosité dynamique locale (harmonique aux nœuds)
-          mu_N = fields%mu_node(i, j + 1)
+          if (use_tens) then
+             mu_N = fields%zeta_node(i, j + 1) - fields%eta_node(i, j + 1)
+          else
+             mu_N = fields%mu_node(i, j + 1)
+          end if
           if (mesh%ny_local >= 2) then
              val = val + mu_N * ((8.0_dp / 3.0_dp) * cfg%bc_top%u / dy) * dx
           else
@@ -1194,8 +1263,11 @@ contains
           if (has_bottom_rough_log_wall(cfg) .and. (.not. is_u_face_in_obstacle(mesh, cfg, i, j))) then
              val = val + bottom_rough_log_coeff(mesh, cfg, fields, i) * cfg%bc_bottom%u
           else
-             ! Calcul de la viscosité dynamique locale (harmonique aux nœuds)
-             mu_S = fields%mu_node(i, j)
+             if (use_tens) then
+                mu_S = fields%zeta_node(i, j) - fields%eta_node(i, j)
+             else
+                mu_S = fields%mu_node(i, j)
+             end if
              if (mesh%ny_local >= 2) then
                 val = val + mu_S * ((8.0_dp / 3.0_dp) * cfg%bc_bottom%u / dy) * dx
              else
@@ -1348,16 +1420,20 @@ contains
 
         ! Évaluation de la condition logique
         if (i == 1 .and. mesh%is_boundary_left .and. cfg%bc_left%btype == BC_DIRICHLET) then
-          ! Calcul de la viscosité dynamique locale (harmonique aux nœuds)
-          mu_W = fields%mu_node(i, j)
-          ! Affectation et calcul numérique
+          if (use_tens) then
+             mu_W = fields%zeta_node(i, j) - fields%eta_node(i, j)
+          else
+             mu_W = fields%mu_node(i, j)
+          end if
           val = val + mu_W * (2.0_dp * cfg%bc_left%v / dx) * dy
         end if
         ! Évaluation de la condition logique
         if (i == mesh%nx_local .and. mesh%is_boundary_right .and. cfg%bc_right%btype == BC_DIRICHLET) then
-          ! Calcul de la viscosité dynamique locale (harmonique aux nœuds)
-          mu_E = fields%mu_node(i + 1, j)
-          ! Affectation et calcul numérique
+          if (use_tens) then
+             mu_E = fields%zeta_node(i + 1, j) - fields%eta_node(i + 1, j)
+          else
+             mu_E = fields%mu_node(i + 1, j)
+          end if
           val = val + mu_E * (2.0_dp * cfg%bc_right%v / dx) * dy
         end if
 
@@ -1413,12 +1489,15 @@ contains
     type(flow_fields_t), intent(inout) :: fields
     real(dp), intent(in)               :: dt
 
-    integer  :: i, j
-    real(dp) :: L0, t0, u0, p0, g_norm, sigma_val, mu_max, u_grav, u_cap
-    real(dp) :: loc_u_max, loc_p_max, u_max, p_max, uc, vc, spd, p_abs
+    integer  :: i, j, i_w, i_e, j_s, j_n
+    real(dp) :: dx, dy, h_min, L0, t0, u0, g_norm, sigma_val, mu_max, u_grav, u_cap
+    real(dp) :: loc_u_max, u_max, uc, vc, spd, u_loc, dt_safe
+    real(dp) :: dx_span, dy_span, gp_x, gp_y, gp_mag
+    real(dp) :: c_loc, c_min_nb, c_max_nb
     real(dp) :: rho_M, mu_M, t_unsteady, t_inert, t_grav, t_press, t_visc, t_cap, t_brinkman, r_loc
-    real(dp) :: alpha_time, dvol, xc, yc, perm_cell
-    logical  :: in_cell_obs
+    real(dp) :: a_in, a_conv, a_visc, a_brink, a_loc, geom_al, visc_fac
+    real(dp) :: alpha_time, dvol
+    logical  :: is_iface, use_conv, use_tens
 
     if (.not. allocated(fields%r_aal)) then
       allocate(fields%r_aal(0:mesh%nx_local+1, 0:mesh%ny_local+1))
@@ -1440,81 +1519,147 @@ contains
       return
     end if
 
-    if (cfg%l0_ref > 0.0_dp) then
-      L0 = cfg%l0_ref
-    else if (cfg%enable_two_phase .and. cfg%ic_radius > 0.0_dp) then
-      L0 = 2.0_dp * cfg%ic_radius
-    else
-      L0 = min(mesh%lx, mesh%ly)
-    end if
-
-    t0 = merge(cfg%t0_ref, dt, cfg%t0_ref > 0.0_dp)
+    dx = mesh%dx; dy = mesh%dy
+    h_min = min(dx, dy)
+    dt_safe = max(dt, 1.0e-15_dp)
+    L0 = merge(cfg%l0_ref, min(mesh%lx, mesh%ly), cfg%l0_ref > 0.0_dp)
+    t0 = merge(cfg%t0_ref, dt_safe, cfg%t0_ref > 0.0_dp)
     g_norm = sqrt(cfg%gx**2 + cfg%gy**2)
-    sigma_val = merge(cfg%sigma, 0.0_dp, cfg%enable_two_phase)
-    alpha_time = merge(1.5_dp, 1.0_dp, (.not. cfg%enable_ssp_rk3_momentum) .and. cfg%time_scheme == TIME_SCHEME_GEAR .and. fields%has_nm1)
-    dvol = mesh%dx * mesh%dy
+    sigma_val = merge(cfg%sigma, 0.0_dp, cfg%enable_two_phase .and. cfg%enable_surface_tension)
+    alpha_time = merge(1.5_dp, 1.0_dp, &
+                       (.not. cfg%enable_ssp_rk3_momentum) .and. &
+                       cfg%time_scheme == TIME_SCHEME_GEAR .and. fields%has_nm1)
+    dvol = dx * dy
+
+    call sync_cell_scalar(mesh, fields%p)
+    if (sigma_val > 0.0_dp) call sync_cell_scalar(mesh, fields%C)
 
     loc_u_max = 0.0_dp
-    loc_p_max = 0.0_dp
     do j = 1, mesh%ny_local
       do i = 1, mesh%nx_local
         uc = 0.5_dp * (fields%u(i, j) + fields%u(i + 1, j))
         vc = 0.5_dp * (fields%v(i, j) + fields%v(i, j + 1))
         spd = sqrt(uc * uc + vc * vc)
         if (spd > loc_u_max) loc_u_max = spd
-        p_abs = abs(fields%p(i, j))
-        if (p_abs > loc_p_max) loc_p_max = p_abs
       end do
     end do
     u_max = global_max(mesh, loc_u_max)
-    p_max = global_max(mesh, loc_p_max)
 
-    u0 = merge(cfg%u0_ref, u_max, cfg%u0_ref > 0.0_dp)
-    if (g_norm > 0.0_dp .and. cfg%u0_ref <= 0.0_dp) then
-       u_grav = 1.0e-7_dp * max(1.0_dp, sqrt(g_norm * L0))
+    if (cfg%u0_ref > 0.0_dp) then
+      u0 = cfg%u0_ref
     else
-       u_grav = 1.0e-12_dp
+      if (g_norm > 0.0_dp) then
+        u_grav = 1.0e-7_dp * max(1.0_dp, sqrt(g_norm * L0))
+      else
+        u_grav = 1.0e-12_dp
+      end if
+      if (u_max > u_grav) then
+        u0 = max(0.1_dp * u_max, 1.0e-6_dp)
+      else
+        u_grav = merge(sqrt(g_norm * L0), 0.0_dp, g_norm > 0.0_dp)
+        mu_max = max(cfg%mu1, cfg%mu2)
+        u_cap  = merge(sigma_val / mu_max, 0.0_dp, sigma_val > 0.0_dp .and. mu_max > 1.0e-30_dp)
+        u0 = max(u_grav, u_cap, L0 / max(t0, 1.0e-12_dp), 1.0e-6_dp)
+      end if
     end if
-    if (u0 < u_grav) then
-      u_grav = merge(sqrt(g_norm * L0), 0.0_dp, g_norm > 0.0_dp)
-      mu_max = max(cfg%mu1, cfg%mu2)
-      u_cap  = merge(sigma_val / mu_max, 0.0_dp, sigma_val > 0.0_dp .and. mu_max > 1.0e-30_dp)
-      u0 = max(u_grav, u_cap, L0 / max(t0, 1.0e-12_dp), 1.0e-3_dp)
-    end if
-    p0 = merge(cfg%p0_ref, p_max, cfg%p0_ref > 0.0_dp)
 
-    ! Équation C-AAL (Vincent et al. 2004 + Brinkman & Compressibilité Bas-Mach)
-    do j = 1, mesh%ny_local
-      do i = 1, mesh%nx_local
-        rho_M = fields%rho(i, j)
-        mu_M  = fields%mu(i, j)
-
-        t_unsteady = alpha_time * rho_M * (L0 * L0) / max(t0, 1.0e-30_dp)
-        t_inert    = rho_M * u0 * L0
-        t_grav     = rho_M * (L0 * L0 / u0) * g_norm
-        t_press    = (p0 * L0) / u0
-        t_visc     = mu_M
-        t_cap      = sigma_val / u0
-        t_brinkman = 0.0_dp
-        block
-          real(dp) :: inv_k_cell
-          inv_k_cell = get_cell_brinkman_inv_perm(mesh, cfg, fields, i, j)
-          if (inv_k_cell > 0.0_dp) then
-            t_brinkman = laminar_mu_cell(fields, i, j) * dvol * inv_k_cell
+    use_tens = (cfg%viscous_model == VISCOUS_TENSORIAL) .and. allocated(fields%kappa_v) .and. allocated(fields%zeta_node)
+    if (cfg%aal_mode == AAL_ALGEBRAIC) then
+      ! 3AL algébrique (Vincent et al., JCP 256, 2014, §2.3.2 Éq. 10)
+      geom_al  = max(1.0e-30_dp, dvol / (h_min * h_min))
+      visc_fac = merge(4.0_dp / 3.0_dp, 2.0_dp, cfg%compressible)
+      use_conv = cfg%enable_convection .and. (.not. (cfg%compressible .and. cfg%enable_ssp_rk3_momentum))
+      do j = 1, mesh%ny_local
+        do i = 1, mesh%nx_local
+          rho_M = fields%rho(i, j)
+          mu_M  = fields%mu(i, j)
+          uc = 0.5_dp * (fields%u(i, j) + fields%u(i + 1, j))
+          vc = 0.5_dp * (fields%v(i, j) + fields%v(i, j + 1))
+          spd = sqrt(uc * uc + vc * vc)
+          a_in   = alpha_time * rho_M * dvol / dt_safe
+          a_conv = merge(rho_M * spd * max(dx, dy), 0.0_dp, use_conv)
+          if (use_tens) then
+            a_visc = max(abs(fields%kappa_v(i, j) + fields%lambda_v(i, j)) * max(dy / dx, dx / dy), &
+                         abs(fields%zeta_node(i, j) - fields%eta_node(i, j)) * max(dy / dx, dx / dy), &
+                         abs(fields%eta_node(i, j)) * max(dy / dx, dx / dy))
+          else
+            a_visc = visc_fac * mu_M * max(dy / dx, dx / dy)
           end if
-        end block
-
-        r_loc = cfg%k_aal * max(t_unsteady, t_inert, t_grav, t_press, t_visc, t_brinkman, t_cap)
-        if (r_loc <= 1.0e-15_dp) r_loc = cfg%r_al
-        if ((cfg%solver_type == SOLVER_CAAL .or. (cfg%compressible .and. cfg%solver_type /= SOLVER_AAL)) .and. &
-            dt > 1.0e-30_dp .and. allocated(fields%chi_T)) then
-          if (fields%chi_T(i, j) > 1.0e-15_dp) then
-            r_loc = r_loc / (1.0_dp + r_loc * (fields%chi_T(i, j) / dt))
+          a_brink = max(get_u_brinkman_coeff(mesh, cfg, fields, i, j, dvol), &
+                        get_u_brinkman_coeff(mesh, cfg, fields, i + 1, j, dvol), &
+                        get_v_brinkman_coeff(mesh, cfg, fields, i, j, dvol), &
+                        get_v_brinkman_coeff(mesh, cfg, fields, i, j + 1, dvol))
+          a_loc = max(a_in, a_conv, a_visc, a_brink)
+          r_loc = max(1.0e-12_dp, cfg%k_aal * a_loc / geom_al)
+          if ((cfg%solver_type == SOLVER_CAAL .or. (cfg%compressible .and. cfg%solver_type /= SOLVER_AAL)) .and. &
+              dt > 1.0e-30_dp .and. allocated(fields%chi_T)) then
+            if (fields%chi_T(i, j) > 1.0e-15_dp) then
+              r_loc = r_loc / (1.0_dp + r_loc * (fields%chi_T(i, j) / dt))
+            end if
           end if
-        end if
-        fields%r_aal(i, j) = r_loc
+          fields%r_aal(i, j) = r_loc
+        end do
       end do
-    end do
+    else
+      ! AAL Physique (Vincent et al., C&F 33, 2004, Éq. 14) : gradient local de p et capillarité bandée
+      do j = 1, mesh%ny_local
+        j_s = merge(1, j - 1, j == 1 .and. mesh%is_boundary_bottom)
+        j_n = merge(mesh%ny_local, j + 1, j == mesh%ny_local .and. mesh%is_boundary_top)
+        dy_span = max(dy, real(j_n - j_s, dp) * dy)
+        do i = 1, mesh%nx_local
+          i_w = merge(1, i - 1, i == 1 .and. mesh%is_boundary_left)
+          i_e = merge(mesh%nx_local, i + 1, i == mesh%nx_local .and. mesh%is_boundary_right)
+          dx_span = max(dx, real(i_e - i_w, dp) * dx)
+          rho_M = fields%rho(i, j)
+          mu_M  = fields%mu(i, j)
+          uc = 0.5_dp * (fields%u(i, j) + fields%u(i + 1, j))
+          vc = 0.5_dp * (fields%v(i, j) + fields%v(i, j + 1))
+          u_loc = merge(cfg%u0_ref, max(sqrt(uc * uc + vc * vc), u0), cfg%u0_ref > 0.0_dp)
+
+          t_unsteady = alpha_time * rho_M * (L0 * L0) / max(t0, 1.0e-30_dp)
+          t_inert    = rho_M * u_loc * L0
+          t_grav     = rho_M * (L0 * L0 / u_loc) * g_norm
+          if (cfg%p0_ref > 0.0_dp) then
+            t_press = (cfg%p0_ref * L0) / u_loc
+          else
+            gp_x = (fields%p(i_e, j) - fields%p(i_w, j)) / dx_span
+            gp_y = (fields%p(i, j_n) - fields%p(i, j_s)) / dy_span
+            gp_mag = sqrt(gp_x * gp_x + gp_y * gp_y)
+            t_press = gp_mag * (L0 * L0) / u_loc
+          end if
+          t_visc = mu_M
+          if (use_tens) then
+            t_visc = max(t_visc, 0.5_dp * abs(fields%kappa_v(i, j)), abs(fields%lambda_v(i, j)), &
+                         0.5_dp * abs(fields%zeta_node(i, j)), abs(fields%eta_node(i, j)))
+          end if
+          t_cap  = 0.0_dp
+          if (sigma_val > 0.0_dp) then
+            c_loc = fields%C(i, j)
+            c_min_nb = min(c_loc, fields%C(i_w, j), fields%C(i_e, j), fields%C(i, j_s), fields%C(i, j_n))
+            c_max_nb = max(c_loc, fields%C(i_w, j), fields%C(i_e, j), fields%C(i, j_s), fields%C(i, j_n))
+            is_iface = (c_max_nb - c_min_nb > 1.0e-3_dp) .or. (c_loc > 1.0e-3_dp .and. c_loc < 1.0_dp - 1.0e-3_dp)
+            if (is_iface) t_cap = sigma_val / u_loc
+          end if
+          t_brinkman = 0.0_dp
+          block
+            real(dp) :: inv_k_cell
+            inv_k_cell = get_cell_brinkman_inv_perm(mesh, cfg, fields, i, j)
+            if (inv_k_cell > 0.0_dp) then
+              t_brinkman = laminar_mu_cell(fields, i, j) * (L0 * L0) * inv_k_cell
+            end if
+          end block
+
+          r_loc = max(1.0e-12_dp, cfg%k_aal * max(t_unsteady, t_inert, t_grav, t_press, t_visc, t_brinkman, t_cap))
+          if ((cfg%solver_type == SOLVER_CAAL .or. (cfg%compressible .and. cfg%solver_type /= SOLVER_AAL)) .and. &
+              dt > 1.0e-30_dp .and. allocated(fields%chi_T)) then
+            if (fields%chi_T(i, j) > 1.0e-15_dp) then
+              r_loc = r_loc / (1.0_dp + r_loc * (fields%chi_T(i, j) / dt))
+            end if
+          end if
+          fields%r_aal(i, j) = r_loc
+        end do
+      end do
+    end if
 
     call sync_cell_scalar(mesh, fields%r_aal)
   end subroutine ns_compute_adaptative_r_al
@@ -1606,10 +1751,11 @@ contains
     real(dp) :: u_aP_2d(0:mesh%nx_local+1, 0:mesh%ny_local+1)
     real(dp) :: v_aP_2d(0:mesh%nx_local+1, 0:mesh%ny_local+1)
     integer  :: i, j, dof, u_nx, v_ny, nx, ny, dof_u, dof_v
-    logical  :: is_wall, is_solid_obs, is_al, use_conv
+    logical  :: is_wall, is_solid_obs, is_al, use_conv, use_tens
 
     dt_safe = merge(dt, 1.0_dp, dt > 1.0e-30_dp)
     use_conv = cfg%enable_convection .and. (.not. (cfg%compressible .and. cfg%enable_ssp_rk3_momentum))
+    use_tens = (cfg%viscous_model == VISCOUS_TENSORIAL) .and. allocated(fields%kappa_v) .and. allocated(fields%zeta_node)
     if ((.not. cfg%enable_ssp_rk3_momentum) .and. cfg%time_scheme == TIME_SCHEME_GEAR .and. fields%has_nm1) then
       alpha_time = 1.5_dp
     else
@@ -1669,12 +1815,19 @@ contains
           cycle
         end if
 
-        mu_e = fields%mu(i, j)
-        mu_w = fields%mu(i - 1, j)
-        cE = visc_elong_coeff * mu_e * (dy / dx)
-        cW = visc_elong_coeff * mu_w * (dy / dx)
-        cN_raw = fields%mu_node(i, j + 1) * (dx / dy)
-        cS_raw = fields%mu_node(i, j)     * (dx / dy)
+        if (use_tens) then
+          cE     = max(0.0_dp, fields%kappa_v(i, j)     + fields%lambda_v(i, j))     * (dy / dx)
+          cW     = max(0.0_dp, fields%kappa_v(i - 1, j) + fields%lambda_v(i - 1, j)) * (dy / dx)
+          cN_raw = max(0.0_dp, fields%zeta_node(i, j + 1) - fields%eta_node(i, j + 1)) * (dx / dy)
+          cS_raw = max(0.0_dp, fields%zeta_node(i, j)     - fields%eta_node(i, j))     * (dx / dy)
+        else
+          mu_e = fields%mu(i, j)
+          mu_w = fields%mu(i - 1, j)
+          cE = visc_elong_coeff * mu_e * (dy / dx)
+          cW = visc_elong_coeff * mu_w * (dy / dx)
+          cN_raw = fields%mu_node(i, j + 1) * (dx / dy)
+          cS_raw = fields%mu_node(i, j)     * (dx / dy)
+        end if
 
         cN_visc = cN_raw
         cS_visc = cS_raw
@@ -1790,12 +1943,19 @@ contains
           cycle
         end if
 
-        mu_n = fields%mu(i, j)
-        mu_s = fields%mu(i, j - 1)
-        cN = visc_elong_coeff * mu_n * (dx / dy)
-        cS = visc_elong_coeff * mu_s * (dx / dy)
-        cE_raw = fields%mu_node(i + 1, j) * (dy / dx)
-        cW_raw = fields%mu_node(i, j)     * (dy / dx)
+        if (use_tens) then
+          cN     = max(0.0_dp, fields%kappa_v(i, j)     + fields%lambda_v(i, j))     * (dx / dy)
+          cS     = max(0.0_dp, fields%kappa_v(i, j - 1) + fields%lambda_v(i, j - 1)) * (dx / dy)
+          cE_raw = max(0.0_dp, fields%zeta_node(i + 1, j) - fields%eta_node(i + 1, j)) * (dy / dx)
+          cW_raw = max(0.0_dp, fields%zeta_node(i, j)     - fields%eta_node(i, j))     * (dy / dx)
+        else
+          mu_n = fields%mu(i, j)
+          mu_s = fields%mu(i, j - 1)
+          cN = visc_elong_coeff * mu_n * (dx / dy)
+          cS = visc_elong_coeff * mu_s * (dx / dy)
+          cE_raw = fields%mu_node(i + 1, j) * (dy / dx)
+          cW_raw = fields%mu_node(i, j)     * (dy / dx)
+        end if
 
         cE_visc = cE_raw
         cW_visc = cW_raw
@@ -1854,12 +2014,10 @@ contains
     end do
     call sync_v(mesh, v_aP_2d)
 
-    ! 3 & 4. Diagonale p et Complément de Schur S avec halos MPI exacts (u_aP_2d, v_aP_2d)
+    ! 3 & 4. Diagonale p et Complément de Schur S + PCD A_p^(1/rho)
     if (cfg%solver_type == SOLVER_MONOLITHIC .and. allocated(this%schur_aP)) then
-      this%schur_aE = 0.0_dp
-      this%schur_aW = 0.0_dp
-      this%schur_aN = 0.0_dp
-      this%schur_aS = 0.0_dp
+      this%schur_aE = 0.0_dp; this%schur_aW = 0.0_dp; this%schur_aN = 0.0_dp; this%schur_aS = 0.0_dp
+      this%pcd_aE   = 0.0_dp; this%pcd_aW   = 0.0_dp; this%pcd_aN   = 0.0_dp; this%pcd_aS   = 0.0_dp
 
       do j = 1, ny
         do i = 1, nx
@@ -1871,6 +2029,7 @@ contains
           if (.not. is_wall) then
             Du = u_aP_2d(i, j)
             this%schur_aW(i, j) = (dy * dy) / max(1.0e-30_dp, Du)
+            this%pcd_aW(i, j)   = (dy / dx) / max(1.0e-12_dp, fields%rho_u(i, j))
           end if
 
           is_wall = (i == nx .and. mesh%is_boundary_right .and. &
@@ -1879,6 +2038,7 @@ contains
           if (.not. is_wall) then
             Du = u_aP_2d(i + 1, j)
             this%schur_aE(i, j) = (dy * dy) / max(1.0e-30_dp, Du)
+            this%pcd_aE(i, j)   = (dy / dx) / max(1.0e-12_dp, fields%rho_u(i + 1, j))
           end if
 
           is_wall = (j == 1 .and. mesh%is_boundary_bottom .and. &
@@ -1887,6 +2047,7 @@ contains
           if (.not. is_wall) then
             Dv = v_aP_2d(i, j)
             this%schur_aS(i, j) = (dx * dx) / max(1.0e-30_dp, Dv)
+            this%pcd_aS(i, j)   = (dx / dy) / max(1.0e-12_dp, fields%rho_v(i, j))
           end if
 
           is_wall = (j == ny .and. mesh%is_boundary_top .and. &
@@ -1895,6 +2056,7 @@ contains
           if (.not. is_wall) then
             Dv = v_aP_2d(i, j + 1)
             this%schur_aN(i, j) = (dx * dx) / max(1.0e-30_dp, Dv)
+            this%pcd_aN(i, j)   = (dx / dy) / max(1.0e-12_dp, fields%rho_v(i, j + 1))
           end if
 
           diag_comp = merge((fields%chi_T(i, j) / dt_safe) * dvol, 0.0_dp, cfg%compressible)
@@ -1902,11 +2064,62 @@ contains
 
           this%schur_aP(i, j) = this%schur_aW(i, j) + this%schur_aE(i, j) + &
                                 this%schur_aS(i, j) + this%schur_aN(i, j) + diag_comp + reg_p
+          this%pcd_aP(i, j)   = this%pcd_aW(i, j) + this%pcd_aE(i, j) + &
+                                this%pcd_aS(i, j) + this%pcd_aN(i, j) + max(1.0e-12_dp * dvol, reg_p)
           this%diag_p(dof) = this%schur_aP(i, j)
         end do
       end do
+
+      if (this%schur_mg%is_init) then
+        call mg_update_operator_2d(this%schur_mg, this%schur_aW, this%schur_aE, this%schur_aS, this%schur_aN, this%schur_aP)
+      end if
+      if (this%pcd_mg%is_init) then
+        call mg_update_operator_2d(this%pcd_mg, this%pcd_aW, this%pcd_aE, this%pcd_aS, this%pcd_aN, this%pcd_aP)
+      end if
+      if (this%u_mg%is_init .and. this%v_mg%is_init) then
+        do j = 1, ny
+          do i = 1, nx
+            dof_u = (j - 1) * u_nx + i
+            this%mg_aW(i, j) = this%u_aW(dof_u); this%mg_aE(i, j) = this%u_aE(dof_u)
+            this%mg_aS(i, j) = this%u_aS(dof_u); this%mg_aN(i, j) = this%u_aN(dof_u)
+            this%mg_aP(i, j) = this%u_aP(dof_u)
+            if (i == nx .and. mesh%is_boundary_right) then
+              if (cfg%bc_right%btype == BC_NEUMANN) then
+                this%mg_aP(nx, j) = max(1.0e-15_dp, this%mg_aP(nx, j) - this%mg_aE(nx, j))
+              end if
+              this%mg_aE(nx, j) = 0.0_dp
+            end if
+          end do
+        end do
+        call mg_update_operator_2d(this%u_mg, this%mg_aW, this%mg_aE, this%mg_aS, this%mg_aN, this%mg_aP)
+
+        do j = 1, ny
+          do i = 1, nx
+            dof_v = (j - 1) * nx + i
+            this%mg_aW(i, j) = this%v_aW(dof_v); this%mg_aE(i, j) = this%v_aE(dof_v)
+            this%mg_aS(i, j) = this%v_aS(dof_v); this%mg_aN(i, j) = this%v_aN(dof_v)
+            this%mg_aP(i, j) = this%v_aP(dof_v)
+            if (j == ny .and. mesh%is_boundary_top) then
+              if (cfg%bc_top%btype == BC_NEUMANN) then
+                this%mg_aP(i, ny) = max(1.0e-15_dp, this%mg_aP(i, ny) - this%mg_aN(i, ny))
+              end if
+              this%mg_aN(i, ny) = 0.0_dp
+            end if
+          end do
+        end do
+        call mg_update_operator_2d(this%v_mg, this%mg_aW, this%mg_aE, this%mg_aS, this%mg_aN, this%mg_aP)
+      end if
     else if (cfg%solver_type == SOLVER_MONOLITHIC) then
       this%diag_p = 1.0_dp
+    end if
+
+    if (cfg%precond_type == PRECOND_ILU0) then
+      call compute_5pt_ilu0_inv_1d(u_nx, ny, this%u_aW, this%u_aS, this%u_aN, this%u_aE, this%u_aP, this%u_ilu_inv)
+      call compute_5pt_ilu0_inv_1d(nx, v_ny, this%v_aW, this%v_aS, this%v_aN, this%v_aE, this%v_aP, this%v_ilu_inv)
+      if (cfg%solver_type == SOLVER_MONOLITHIC .and. allocated(this%schur_aP)) then
+        call compute_5pt_ilu0_inv_2d(nx, ny, this%schur_aW, this%schur_aS, this%schur_aN, &
+                                     this%schur_aE, this%schur_aP, this%schur_ilu_inv)
+      end if
     end if
   end subroutine ns_assemble_preconditioner_blocks
 
@@ -2571,8 +2784,9 @@ contains
     real(dp) :: du_dx_c, dv_dy_c, div_c, du_dy_nd, dv_dx_nd
     real(dp) :: v_e, v_w, u_n, u_s, txx_e, txx_w, txy_e, txy_w, tyy_n, tyy_s, txy_n, txy_s
     real(dp) :: tv_e, tv_w, tv_n, tv_s, fx_c, fy_c
-    real(dp) :: c_frac, gam1, gam2, cv1, cv2, cv_eff, q_eff, pinf_eff, b_eff, covol
-    real(dp), allocatable :: tau_xx(:, :), tau_yy(:, :), tau_xy(:, :)
+    real(dp) :: c_frac, gam1, gam2, cv1, cv2, cv_eff, q_eff, pinf_eff, b_eff, covol, mu_rot, mu_sh, t_val
+    logical  :: use_tens
+    real(dp), allocatable :: tau_xx(:, :), tau_yy(:, :), tau_xy(:, :), tau_yx(:, :)
 
     if (.not. cfg%compressible) return
 
@@ -2580,17 +2794,23 @@ contains
     ny = mesh%ny_local
     dx = mesh%dx
     dy = mesh%dy
+    use_tens = (cfg%viscous_model == VISCOUS_TENSORIAL) .and. allocated(fields%kappa_v) .and. allocated(fields%zeta_node)
 
-    allocate(tau_xx(0:nx+1, 0:ny+1), tau_yy(0:nx+1, 0:ny+1), tau_xy(0:nx+1, 0:ny+1))
-    tau_xx = 0.0_dp; tau_yy = 0.0_dp; tau_xy = 0.0_dp
+    allocate(tau_xx(0:nx+1, 0:ny+1), tau_yy(0:nx+1, 0:ny+1), tau_xy(0:nx+1, 0:ny+1), tau_yx(0:nx+1, 0:ny+1))
+    tau_xx = 0.0_dp; tau_yy = 0.0_dp; tau_xy = 0.0_dp; tau_yx = 0.0_dp
 
     do j = 1, ny
        do i = 1, nx
           du_dx_c = (fields%u(i + 1, j) - fields%u(i, j)) / dx
           dv_dy_c = (fields%v(i, j + 1) - fields%v(i, j)) / dy
           div_c = du_dx_c + dv_dy_c
-          tau_xx(i, j) = fields%mu(i, j) * (2.0_dp * du_dx_c - (2.0_dp / 3.0_dp) * div_c)
-          tau_yy(i, j) = fields%mu(i, j) * (2.0_dp * dv_dy_c - (2.0_dp / 3.0_dp) * div_c)
+          if (use_tens) then
+             tau_xx(i, j) = fields%kappa_v(i, j) * du_dx_c + fields%lambda_v(i, j) * div_c
+             tau_yy(i, j) = fields%kappa_v(i, j) * dv_dy_c + fields%lambda_v(i, j) * div_c
+          else
+             tau_xx(i, j) = fields%mu(i, j) * (2.0_dp * du_dx_c - (2.0_dp / 3.0_dp) * div_c)
+             tau_yy(i, j) = fields%mu(i, j) * (2.0_dp * dv_dy_c - (2.0_dp / 3.0_dp) * div_c)
+          end if
        end do
     end do
     call exchange_halos_scalar(tau_xx, mesh)
@@ -2604,7 +2824,16 @@ contains
        do i = 1, nx + 1
           du_dy_nd = (fields%u(i, j) - fields%u(i, j - 1)) / dy
           dv_dx_nd = (fields%v(i, j) - fields%v(i - 1, j)) / dx
-          tau_xy(i, j) = fields%mu_node(i, j) * (du_dy_nd + dv_dx_nd)
+          if (use_tens) then
+             mu_rot = fields%eta_node(i, j)
+             mu_sh  = fields%zeta_node(i, j) - mu_rot
+             tau_xy(i, j) = mu_sh * du_dy_nd + mu_rot * dv_dx_nd
+             tau_yx(i, j) = mu_sh * dv_dx_nd + mu_rot * du_dy_nd
+          else
+             t_val = fields%mu_node(i, j) * (du_dy_nd + dv_dx_nd)
+             tau_xy(i, j) = t_val
+             tau_yx(i, j) = t_val
+          end if
        end do
     end do
 
@@ -2629,8 +2858,8 @@ contains
 
           txx_e = 0.5_dp * (tau_xx(i, j) + tau_xx(i + 1, j))
           txx_w = 0.5_dp * (tau_xx(i - 1, j) + tau_xx(i, j))
-          txy_e = 0.5_dp * (tau_xy(i + 1, j) + tau_xy(i + 1, j + 1))
-          txy_w = 0.5_dp * (tau_xy(i, j) + tau_xy(i, j + 1))
+          txy_e = 0.5_dp * (tau_yx(i + 1, j) + tau_yx(i + 1, j + 1))
+          txy_w = 0.5_dp * (tau_yx(i, j) + tau_yx(i, j + 1))
           tyy_n = 0.5_dp * (tau_yy(i, j) + tau_yy(i, j + 1))
           tyy_s = 0.5_dp * (tau_yy(i, j - 1) + tau_yy(i, j))
           txy_n = 0.5_dp * (tau_xy(i, j + 1) + tau_xy(i + 1, j + 1))
@@ -2688,7 +2917,7 @@ contains
                 pinf_eff = c_frac * cfg%p_inf1 + (1.0_dp - c_frac) * cfg%p_inf2
                 b_eff = c_frac * cfg%b_nasg1 + (1.0_dp - c_frac) * cfg%b_nasg2
                 covol = max(0.0_dp, 1.0_dp / rho_new - b_eff)
-                fields%T(i, j) = max(1.0_dp, (e_new - 0.5_dp * v_sq - q_eff - pinf_eff * covol) / max(1.0e-12_dp, cv_eff))
+                fields%T(i, j) = max(1.0e-12_dp, (e_new - 0.5_dp * v_sq - q_eff - pinf_eff * covol) / max(1.0e-12_dp, cv_eff))
              end if
           end if
        end do
@@ -2698,7 +2927,7 @@ contains
     call exchange_halos_scalar(fields%energy, mesh)
     call exchange_halos_scalar(fields%T, mesh)
     call apply_thermal_boundary_conditions(mesh, cfg, fields)
-    deallocate(tau_xx, tau_yy, tau_xy)
+    deallocate(tau_xx, tau_yy, tau_xy, tau_yx)
   end subroutine ns_solve_total_energy
 
   !-----------------------------------------------------------------------------
@@ -2902,11 +3131,13 @@ contains
           v_node_n = 0.5_dp * (v_adv(min(nx, i), j + 1) + v_adv(max(0, i - 1), j + 1))
           v_node_s = 0.5_dp * (v_adv(min(nx, i), j)     + v_adv(max(0, i - 1), j))
           val_e = cui_face(rhou(max(i_min_w, i - 1), j), rhou(i, j), &
-                           rhou(min(i_max_e, i + 1), j), rhou(min(i_max_e, i + 2), j), u_c, i - 1 >= i_min_w, i + 2 <= i_max_e, use_cui)
+                           rhou(min(i_max_e, i + 1), j), rhou(min(i_max_e, i + 2), j), &
+                           u_c, i - 1 >= i_min_w, i + 2 <= i_max_e, use_cui)
           val_w = cui_face(rhou(max(i_min_w, i - 2), j), rhou(max(i_min_w, i - 1), j), &
                            rhou(i, j), rhou(min(i_max_e, i + 1), j), u_w, i - 2 >= i_min_w, i + 1 <= i_max_e, use_cui)
           val_n = cui_face(rhou(i, max(j_min_s, j - 1)), rhou(i, j), &
-                           rhou(i, min(j_max_n, j + 1)), rhou(i, min(j_max_n, j + 2)), v_node_n, j - 1 >= j_min_s, j + 2 <= j_max_n, use_cui)
+                           rhou(i, min(j_max_n, j + 1)), rhou(i, min(j_max_n, j + 2)), &
+                           v_node_n, j - 1 >= j_min_s, j + 2 <= j_max_n, use_cui)
           val_s = cui_face(rhou(i, max(j_min_s, j - 2)), rhou(i, max(j_min_s, j - 1)), &
                            rhou(i, j), rhou(i, min(j_max_n, j + 1)), v_node_s, j - 2 >= j_min_s, j + 1 <= j_max_n, use_cui)
           div_fu(i, j) = (u_c * val_e - u_w * val_w) / dx + (v_node_n * val_n - v_node_s * val_s) / dy
@@ -2938,11 +3169,13 @@ contains
           u_node_e = 0.5_dp * (u_adv(i + 1, min(ny, j)) + u_adv(i + 1, max(0, j - 1)))
           u_node_w = 0.5_dp * (u_adv(i,     min(ny, j)) + u_adv(i,     max(0, j - 1)))
           val_e = cui_face(rhov(max(i_min_w, i - 1), j), rhov(i, j), &
-                           rhov(min(i_max_e, i + 1), j), rhov(min(i_max_e, i + 2), j), u_node_e, i - 1 >= i_min_w, i + 2 <= i_max_e, use_cui)
+                           rhov(min(i_max_e, i + 1), j), rhov(min(i_max_e, i + 2), j), &
+                           u_node_e, i - 1 >= i_min_w, i + 2 <= i_max_e, use_cui)
           val_w = cui_face(rhov(max(i_min_w, i - 2), j), rhov(max(i_min_w, i - 1), j), &
                            rhov(i, j), rhov(min(i_max_e, i + 1), j), u_node_w, i - 2 >= i_min_w, i + 1 <= i_max_e, use_cui)
           val_n = cui_face(rhov(i, max(j_min_s, j - 1)), rhov(i, j), &
-                           rhov(i, min(j_max_n, j + 1)), rhov(i, min(j_max_n, j + 2)), v_c, j - 1 >= j_min_s, j + 2 <= j_max_n, use_cui)
+                           rhov(i, min(j_max_n, j + 1)), rhov(i, min(j_max_n, j + 2)), &
+                           v_c, j - 1 >= j_min_s, j + 2 <= j_max_n, use_cui)
           val_s = cui_face(rhov(i, max(j_min_s, j - 2)), rhov(i, max(j_min_s, j - 1)), &
                            rhov(i, j), rhov(i, min(j_max_n, j + 1)), v_s, j - 2 >= j_min_s, j + 1 <= j_max_n, use_cui)
           div_fv(i, j) = (u_node_e * val_e - u_node_w * val_w) / dx + (v_c * val_n - v_s * val_s) / dy
@@ -2965,5 +3198,128 @@ contains
     den = k1 + k2
     face_harmonic_k = merge(2.0_dp * k1 * k2 / den, 0.0_dp, den > 1.0e-30_dp)
   end function face_harmonic_k
+
+  subroutine compute_5pt_ilu0_inv_1d(nx_l, ny_l, aW, aS, aN, aE, aP, ilu_inv)
+    integer,  intent(in)  :: nx_l, ny_l
+    real(dp), intent(in)  :: aW(:), aS(:), aN(:), aE(:), aP(:)
+    real(dp), intent(out) :: ilu_inv(:)
+    integer  :: i, j, dof
+    real(dp) :: dtild
+
+    do j = 1, ny_l
+      do i = 1, nx_l
+        dof = (j - 1) * nx_l + i
+        dtild = aP(dof)
+        if (j > 1) dtild = dtild - aS(dof) * ilu_inv(dof - nx_l) * aN(dof - nx_l)
+        if (i > 1) dtild = dtild - aW(dof) * ilu_inv(dof - 1)    * aE(dof - 1)
+        if (abs(dtild) < 1.0e-15_dp) dtild = sign(1.0e-15_dp, dtild)
+        ilu_inv(dof) = 1.0_dp / dtild
+      end do
+    end do
+  end subroutine compute_5pt_ilu0_inv_1d
+
+  subroutine compute_5pt_ilu0_inv_2d(nx_l, ny_l, aW, aS, aN, aE, aP, ilu_inv)
+    integer,  intent(in)  :: nx_l, ny_l
+    real(dp), intent(in)  :: aW(:, :), aS(:, :), aN(:, :), aE(:, :), aP(:, :)
+    real(dp), intent(out) :: ilu_inv(:)
+    integer  :: i, j, dof
+    real(dp) :: dtild
+
+    do j = 1, ny_l
+      do i = 1, nx_l
+        dof = (j - 1) * nx_l + i
+        dtild = aP(i, j)
+        if (j > 1) dtild = dtild - aS(i, j) * ilu_inv(dof - nx_l) * aN(i, j - 1)
+        if (i > 1) dtild = dtild - aW(i, j) * ilu_inv(dof - 1)    * aE(i - 1, j)
+        if (abs(dtild) < 1.0e-15_dp) dtild = sign(1.0e-15_dp, dtild)
+        ilu_inv(dof) = 1.0_dp / dtild
+      end do
+    end do
+  end subroutine compute_5pt_ilu0_inv_2d
+
+  !-----------------------------------------------------------------------------
+  ! Couplage visqueux hors-diagonale F_uv 2D : rhs_u <- rhs_u - F_uv * r_v
+  !-----------------------------------------------------------------------------
+  subroutine apply_Fuv_2d(mesh, cfg, fields, rv, rhs_u)
+    type(mesh_2d_t),     intent(in)    :: mesh
+    type(config_t),      intent(in)    :: cfg
+    type(flow_fields_t), intent(in)    :: fields
+    real(dp),            intent(in)    :: rv(0:mesh%nx_local+1, 0:mesh%ny_local+1)
+    real(dp),            intent(inout) :: rhs_u(:)
+
+    integer  :: i, j, nx, ny, u_nx, dof
+    real(dp) :: dx, dy, dv_dy_e, dv_dy_w, dv_dx_n, dv_dx_s, tn, ts, c_term
+    logical  :: is_wall, use_tens, rough_bot
+
+    nx = mesh%nx_local; ny = mesh%ny_local
+    u_nx = nx; if (mesh%is_boundary_right) u_nx = u_nx + 1
+    dx = mesh%dx; dy = mesh%dy
+    use_tens = (cfg%viscous_model == VISCOUS_TENSORIAL) .and. allocated(fields%eta_node) .and. allocated(fields%lambda_v)
+
+    do j = 1, ny
+      rough_bot = (j == 1 .and. mesh%is_boundary_bottom .and. cfg%bc_bottom%btype == BC_DIRICHLET .and. &
+                   cfg%turbulence%enabled .and. trim(cfg%turbulence%wall_stress_model) == "LOG_LAW" .and. &
+                   cfg%turbulence%roughness_ks > 0.0_dp)
+      do i = 1, u_nx
+        is_wall = (i == 1 .and. mesh%is_boundary_left) .or. &
+                  (i == u_nx .and. mesh%is_boundary_right) .or. &
+                  (is_u_face_in_obstacle(mesh, cfg, i, j) .and. get_u_obstacle_perm(mesh, cfg, i, j) <= 1.0e-12_dp)
+        if (is_wall) cycle
+
+        dof = (j - 1) * u_nx + i
+        dv_dy_e = (rv(i,     j + 1) - rv(i,     j)) / dy
+        dv_dy_w = (rv(i - 1, j + 1) - rv(i - 1, j)) / dy
+        dv_dx_n = (rv(i,     j + 1) - rv(i - 1, j + 1)) / dx
+        dv_dx_s = (rv(i,     j    ) - rv(i - 1, j    )) / dx
+
+        if (use_tens) then
+          tn = fields%eta_node(i, j + 1) * dv_dx_n
+          if (rough_bot .and. .not. is_u_face_in_obstacle(mesh, cfg, i, j)) then
+            ts = 0.0_dp
+          else
+            ts = fields%eta_node(i, j) * dv_dx_s
+          end if
+          c_term = -(tn - ts) * dx - dy * (fields%lambda_v(i, j) * dv_dy_e - fields%lambda_v(i - 1, j) * dv_dy_w)
+        else
+          tn = fields%mu_node(i, j + 1) * dv_dx_n
+          if (rough_bot .and. .not. is_u_face_in_obstacle(mesh, cfg, i, j)) then
+            ts = 0.0_dp
+          else
+            ts = fields%mu_node(i, j) * dv_dx_s
+          end if
+          c_term = -(tn - ts) * dx
+          if (cfg%compressible) then
+            c_term = c_term + (2.0_dp / 3.0_dp) * dy * (fields%mu(i, j) * dv_dy_e - fields%mu(i - 1, j) * dv_dy_w)
+          end if
+        end if
+        rhs_u(dof) = rhs_u(dof) - c_term
+      end do
+    end do
+  end subroutine apply_Fuv_2d
+
+  !-----------------------------------------------------------------------------
+  ! Opérateur convectif scalaire dans l'espace de pression N_p^(1) (El Ouafa C&F 2023 Éq. 21c)
+  !-----------------------------------------------------------------------------
+  subroutine apply_Np_2d(mesh, fields, phi, np_out)
+    type(mesh_2d_t),     intent(in)  :: mesh
+    type(flow_fields_t), intent(in)  :: fields
+    real(dp),            intent(in)  :: phi(0:mesh%nx_local+1, 0:mesh%ny_local+1)
+    real(dp),            intent(out) :: np_out(1:mesh%nx_local, 1:mesh%ny_local)
+
+    integer  :: i, j, nx, ny
+    real(dp) :: dx, dy, fe, fw, fn, fs
+
+    nx = mesh%nx_local; ny = mesh%ny_local
+    dx = mesh%dx; dy = mesh%dy
+    do j = 1, ny
+      do i = 1, nx
+        fe = (max(fields%u(i + 1, j), 0.0_dp) * phi(i, j)     + min(fields%u(i + 1, j), 0.0_dp) * phi(i + 1, j)) * dy
+        fw = (max(fields%u(i,     j), 0.0_dp) * phi(i - 1, j) + min(fields%u(i,     j), 0.0_dp) * phi(i,     j)) * dy
+        fn = (max(fields%v(i, j + 1), 0.0_dp) * phi(i, j)     + min(fields%v(i, j + 1), 0.0_dp) * phi(i, j + 1)) * dx
+        fs = (max(fields%v(i, j    ), 0.0_dp) * phi(i, j - 1) + min(fields%v(i, j    ), 0.0_dp) * phi(i,     j)) * dx
+        np_out(i, j) = (fe - fw) + (fn - fs)
+      end do
+    end do
+  end subroutine apply_Np_2d
 
 end module module_navier_stokes

@@ -19,7 +19,7 @@ module module_fields
   private
 
   ! Exportation publique du type conteneur et des routines associées
-  public :: flow_fields_t, allocate_fields, deallocate_fields, reset_fields
+  public :: flow_fields_t, allocate_fields, deallocate_fields, reset_fields, ensure_tensorial_allocated
 
   !-----------------------------------------------------------------------------
   ! Structure de données contenant l'ensemble des champs physiques du sous-domaine
@@ -44,6 +44,11 @@ module module_fields
      real(dp), allocatable :: rho_v(:, :)    ! Masse volumique interpolée aux faces v [kg/m^3]
      real(dp), allocatable :: mu(:, :)       ! Viscosité dynamique au centre des mailles [Pa.s]
      real(dp), allocatable :: mu_node(:, :)  ! Viscosité harmonique aux sommets/nœuds (i+1/2, j+1/2) [Pa.s]
+     ! Viscosité tensorielle optionnelle en 4 composantes (Vincent JCP 2014 ; allouée si TENSORIAL)
+     real(dp), allocatable :: kappa_v(:, :)
+     real(dp), allocatable :: lambda_v(:, :)
+     real(dp), allocatable :: zeta_node(:, :)
+     real(dp), allocatable :: eta_node(:, :)
 
      ! --- Forces Capillaires et Tension de Surface (Modèle CSF Brackbill) ---
      real(dp), allocatable :: fx_sigma(:, :) ! Force capillaire volumique selon X aux faces u [N/m^3]
@@ -257,10 +262,36 @@ contains
     if (allocated(fields%B))                 deallocate(fields%B)
     if (allocated(fields%eps_f))             deallocate(fields%eps_f)
     if (allocated(fields%inv_K))             deallocate(fields%inv_K)
+    if (allocated(fields%kappa_v))           deallocate(fields%kappa_v)
+    if (allocated(fields%lambda_v))          deallocate(fields%lambda_v)
+    if (allocated(fields%zeta_node))         deallocate(fields%zeta_node)
+    if (allocated(fields%eta_node))          deallocate(fields%eta_node)
 
     fields%nx = 0
     fields%ny = 0
   end subroutine deallocate_fields
+
+  subroutine ensure_tensorial_allocated(fields, nx, ny)
+    type(flow_fields_t), intent(inout) :: fields
+    integer,             intent(in)    :: nx, ny
+
+    if (.not. allocated(fields%kappa_v)) then
+       allocate(fields%kappa_v(0:nx+1, 0:ny+1))
+       fields%kappa_v = 2.0e-3_dp
+    end if
+    if (.not. allocated(fields%lambda_v)) then
+       allocate(fields%lambda_v(0:nx+1, 0:ny+1))
+       fields%lambda_v = 0.0_dp
+    end if
+    if (.not. allocated(fields%zeta_node)) then
+       allocate(fields%zeta_node(0:nx+1, 0:ny+1))
+       fields%zeta_node = 2.0e-3_dp
+    end if
+    if (.not. allocated(fields%eta_node)) then
+       allocate(fields%eta_node(0:nx+1, 0:ny+1))
+       fields%eta_node = 1.0e-3_dp
+    end if
+  end subroutine ensure_tensorial_allocated
 
   !=============================================================================
   ! Routine : reset_fields

@@ -75,6 +75,14 @@ module module_constants
   integer, parameter, public :: PRECOND_BLOCK_TRIANGULAR = 4
   ! Préconditionneur personnalisé utilisateur (pointeur de procédure custom_precond_hook)
   integer, parameter, public :: PRECOND_CUSTOM           = 5
+  ! Lisseur Red-Black Gauss-Seidel / SSOR à parité globale MPI
+  integer, parameter, public :: PRECOND_RB_SSOR          = 6
+  ! Bloc-triangulaire Schur diagonal avec Multigrille Géométrique 2D (GMG)
+  integer, parameter, public :: PRECOND_BT_SBP_GMG       = 7
+  ! Bloc-triangulaire PCD (El Ouafa C&F 2023 Éq. 20) avec Multigrille Géométrique 2D
+  integer, parameter, public :: PRECOND_BT_PCD_GMG       = 8
+  ! Bloc-triangulaire PCD (El Ouafa C&F 2023 Éq. 20) avec lissage RB-SSOR 2D
+  integer, parameter, public :: PRECOND_BT_PCD           = 9
 
   ! --- 7. Schémas de Discrétisation Spatiale des Termes Convectifs ---
   ! Schéma décentré amont d'ordre 1 (Upwind) inconditionnellement stable mais diffusif
@@ -117,6 +125,8 @@ module module_constants
   integer, parameter, public :: IC_VISCOUS_JET      = 10
   ! Cylindre rigide/dense en chute libre avec intégration géométrique PLIC (Cas 3.1 Fluids 2021)
   integer, parameter, public :: IC_CYLINDER         = 11
+  ! Tube de choc 1D/2D de Sod (fluide compressible All-Mach)
+  integer, parameter, public :: IC_SOD_SHOCK_TUBE   = 12
 
   ! --- 10. Formes Géométriques d'Obstacles Immergés (Brinkman) ---
   ! Aucun obstacle immergé dans le domaine fluide
@@ -153,5 +163,17 @@ module module_constants
   integer, parameter, public :: BIO_IC_SMOOTH_BOX        = 2
   integer, parameter, public :: BIO_IC_DISK              = 3
   integer, parameter, public :: BIO_IC_CONFORMAL_BED     = 4
+
+  ! --- 15. Mode de pénalité Lagrangien Augmenté Adaptatif (Vincent C&F 2004 / JCP 2014) ---
+  integer, parameter, public :: AAL_PHYSICAL  = 1
+  integer, parameter, public :: AAL_ALGEBRAIC = 2
+
+  ! --- 16. Modèle visqueux tensoriel en 4 viscosités (Caltagirone & Vincent 2001 / JCP 2014) ---
+  integer, parameter, public :: VISCOUS_NEWTONIAN = 1
+  integer, parameter, public :: VISCOUS_TENSORIAL = 2
+  integer, parameter, public :: NVL_DISCONTINUOUS = 1
+  integer, parameter, public :: NVL_ARITHMETIC    = 2
+  integer, parameter, public :: NVL_HARMONIC      = 3
+  integer, parameter, public :: NVL_MIXED         = 4
 
 end module module_constants

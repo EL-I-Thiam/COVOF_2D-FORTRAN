@@ -244,6 +244,14 @@ module module_config
      real(dp) :: hb_K = 1.0e-3_dp, hb_n = 1.0_dp, hb_tau_y = 0.0_dp
      real(dp) :: hb_m_reg = 200.0_dp, hb_gamma_min = 1.0e-6_dp, hb_mu_max = 100.0_dp
      real(dp) :: cy_mu0 = 1.0_dp, cy_mu_inf = 1.0e-3_dp, cy_lambda = 1.0_dp, cy_n = 0.5_dp, cy_a = 2.0_dp
+     ! Décomposition tensorielle en 4 viscosités (Vincent JCP 2014)
+     integer  :: viscous_model    = VISCOUS_NEWTONIAN
+     integer  :: tensorial_nvl    = NVL_HARMONIC
+     real(dp) :: kappa_ratio      = 2.0_dp
+     real(dp) :: zeta_ratio       = 2.0_dp
+     real(dp) :: eta_ratio        = 1.0_dp
+     real(dp) :: lambda_ratio     = 0.0_dp
+     logical  :: has_lambda_ratio = .false.
      ! Déclaration de variable locale / paramètre de calcul
      real(dp) :: sigma = 0.0_dp
      ! Déclaration de variable locale / paramètre de calcul
@@ -330,6 +338,9 @@ module module_config
      ! Déclaration de la largeur initiale de jet liquide (Cas 3.3 Fluids 2021)
      real(dp) :: ic_jet_width = 0.08_dp
      real(dp) :: ic_p0 = 0.0_dp
+     real(dp) :: ic_p_right = 0.0_dp
+     real(dp) :: ic_T_left = 0.0_dp
+     real(dp) :: ic_T_right = 0.0_dp
 
      ! Solvers
      integer  :: solver_type = SOLVER_AUGMENTED_LAGRANGIAN
@@ -350,6 +361,8 @@ module module_config
      real(dp) :: t0_ref        = 0.0_dp      ! Échelle de temps t0 [s] (0 = auto = dt)
      real(dp) :: u0_ref        = 0.0_dp      ! Échelle de vitesse u0 [m/s] (0 = auto)
      real(dp) :: p0_ref        = 0.0_dp      ! Échelle de pression p0 [Pa] (0 = auto)
+     integer  :: aal_mode      = AAL_PHYSICAL ! Mode AAL_PHYSICAL ou AAL_ALGEBRAIC (3AL)
+     logical  :: aal_projection_corrector = .false. ! Étape 3 post-Uzawa (Vincent 2004 §2.2)
      ! Déclaration de variable locale / paramètre de calcul
      integer  :: uzawa_iter = 1
      ! Déclaration de variable locale / paramètre de calcul
@@ -375,6 +388,12 @@ module module_config
      type(sediment_config_t)        :: sediment
      type(turbulence_config_t)      :: turbulence
      type(biofilm_config_t)         :: biofilm
+     logical  :: mg_enabled       = .true.
+     integer  :: mg_max_levels    = 6
+     integer  :: mg_nu_pre        = 2
+     integer  :: mg_nu_post       = 2
+     integer  :: mg_coarse_sweeps = 16
+     real(dp) :: mg_omega         = 1.0_dp
   end type config_t
 
 contains
@@ -387,6 +406,7 @@ contains
     type(bc_t), intent(out) :: bc
     ! Déclaration de variable locale / paramètre de calcul
     character(len=32) :: btype_str, ttype_str
+    real(dp) :: def_r
 
     ! Appel de sous-programme modulaire
     call json_get_string(buf, trim(prefix) // ".type", btype_str, "DIRICHLET")
@@ -414,14 +434,10 @@ contains
 
     ! Appel de sous-programme modulaire
     call json_get_real(buf, trim(prefix) // ".u", bc%u, 0.0_dp)
-    ! Appel de sous-programme modulaire
-    call json_get_real(buf, trim(prefix) // ".u_mean", bc%u, bc%u)
-    ! Appel de sous-programme modulaire
-    call json_get_real(buf, trim(prefix) // ".u_val", bc%u, bc%u)
-    ! Appel de sous-programme modulaire
+    def_r = bc%u; call json_get_real(buf, trim(prefix) // ".u_mean", bc%u, def_r)
+    def_r = bc%u; call json_get_real(buf, trim(prefix) // ".u_val", bc%u, def_r)
     call json_get_real(buf, trim(prefix) // ".v", bc%v, 0.0_dp)
-    ! Appel de sous-programme modulaire
-    call json_get_real(buf, trim(prefix) // ".v_val", bc%v, bc%v)
+    def_r = bc%v; call json_get_real(buf, trim(prefix) // ".v_val", bc%v, def_r)
     ! Lecture du profil de frontière (Cas 3.3 Fluids 2021)
     call json_get_string(buf, trim(prefix) // ".profile", bc%profile, "UNIFORM")
     ! Lecture de la largeur de l'injecteur
@@ -444,8 +460,7 @@ contains
     end if
     ! Appel de sous-programme modulaire
     call json_get_real(buf, trim(prefix) // ".T", bc%T, 0.0_dp)
-    ! Appel de sous-programme modulaire
-    call json_get_real(buf, trim(prefix) // ".T_val", bc%T, bc%T)
+    def_r = bc%T; call json_get_real(buf, trim(prefix) // ".T_val", bc%T, def_r)
 
     ! Palier P2 : condition limite scalaire passif phi & hauteur d'eau libre
     call json_get_string(buf, trim(prefix) // ".phi_type", ttype_str, "NEUMANN")
@@ -476,7 +491,7 @@ contains
        bc%S_type = BC_NEUMANN
     end if
     call json_get_real(buf, trim(prefix) // ".S", bc%S_val, 0.0_dp)
-    call json_get_real(buf, trim(prefix) // ".S_val", bc%S_val, bc%S_val)
+    def_r = bc%S_val; call json_get_real(buf, trim(prefix) // ".S_val", bc%S_val, def_r)
     call json_get_string(buf, trim(prefix) // ".S_profile", bc%S_profile, "UNIFORM")
     call json_get_real(buf, trim(prefix) // ".S_center", bc%S_center, bc%jet_center)
     call json_get_real(buf, trim(prefix) // ".S_width", bc%S_width, bc%jet_width)
@@ -495,6 +510,10 @@ contains
     character(len=:), allocatable :: buf
     ! Déclaration de variable locale / paramètre de calcul
     character(len=64) :: str_val
+    character(len=512) :: def_s
+    real(dp) :: def_r
+    integer  :: def_i
+    logical  :: def_b
     ! Déclaration de variable locale / paramètre de calcul
     integer :: stat
 
@@ -509,7 +528,7 @@ contains
 
     ! Case name & mode
     call json_get_string(buf, "case_name", cfg%case_name, "covof_case")
-    call json_get_string(buf, "output.case_name", cfg%case_name, cfg%case_name)
+    def_s = cfg%case_name; call json_get_string(buf, "output.case_name", cfg%case_name, trim(def_s))
     call json_get_string(buf, "test_case", cfg%test_case, "CAS_3_1")
     call json_get_string(buf, "mode", cfg%mode, "NAVIER_STOKES")
 
@@ -599,6 +618,36 @@ contains
     call json_get_real(buf, "physics.cy_n",         cfg%cy_n,         0.5_dp)
     call json_get_real(buf, "physics.cy_a",         cfg%cy_a,         2.0_dp)
 
+    call json_get_string(buf, "physics.viscous_model", str_val, "NEWTONIAN")
+    select case (trim(adjustl(str_val)))
+    case ("TENSORIAL", "SVP", "ITPM", "SPLIT_VISCOUS", "CALTAGIRONE_VINCENT")
+       cfg%viscous_model = VISCOUS_TENSORIAL
+    case default
+       cfg%viscous_model = VISCOUS_NEWTONIAN
+    end select
+    call json_get_string(buf, "physics.tensorial_nvl", str_val, "NVL3")
+    select case (trim(adjustl(str_val)))
+    case ("NVL1", "DISCONTINUOUS", "HEAVISIDE")
+       cfg%tensorial_nvl = NVL_DISCONTINUOUS
+    case ("NVL2", "ARITHMETIC")
+       cfg%tensorial_nvl = NVL_ARITHMETIC
+    case ("NVL4", "MIXED")
+       cfg%tensorial_nvl = NVL_MIXED
+    case default
+       cfg%tensorial_nvl = NVL_HARMONIC
+    end select
+    call json_get_real(buf, "physics.kappa_ratio",  cfg%kappa_ratio,  2.0_dp)
+    call json_get_real(buf, "physics.zeta_ratio",   cfg%zeta_ratio,   2.0_dp)
+    call json_get_real(buf, "physics.eta_ratio",    cfg%eta_ratio,    1.0_dp)
+    call json_get_real(buf, "physics.lambda_ratio", def_r,           -9999.0_dp)
+    if (def_r > -9998.0_dp) then
+       cfg%has_lambda_ratio = .true.
+       cfg%lambda_ratio     = def_r
+    else
+       cfg%has_lambda_ratio = .false.
+       cfg%lambda_ratio     = 0.0_dp
+    end if
+
     ! Appel de sous-programme modulaire
     call json_get_real(buf, "physics.fluid1.rho", cfg%rho1, 1.0_dp)
     ! Appel de sous-programme modulaire
@@ -616,6 +665,9 @@ contains
        cfg%compressible = .true.
     end if
     call json_get_bool(buf, "physics.enable_ssp_rk3_momentum", cfg%enable_ssp_rk3_momentum, cfg%compressible)
+    if (.not. cfg%has_lambda_ratio) then
+       cfg%lambda_ratio = merge(-2.0_dp / 3.0_dp, 0.0_dp, cfg%compressible)
+    end if
     call json_get_bool(buf, "physics.enable_diffusion_smoothing", cfg%enable_diffusion_smoothing, .false.)
     call json_get_int(buf, "physics.diffusion_smoothing_steps", cfg%diffusion_smoothing_steps, 3)
 
@@ -643,8 +695,7 @@ contains
 
     ! Thermal
     call json_get_bool(buf, "physics.enable_energy", cfg%enable_energy, .false.)
-    ! Appel de sous-programme modulaire
-    call json_get_bool(buf, "thermal.enable_energy", cfg%enable_energy, cfg%enable_energy)
+    def_b = cfg%enable_energy; call json_get_bool(buf, "thermal.enable_energy", cfg%enable_energy, def_b)
     ! Appel de sous-programme modulaire
     call json_get_real(buf, "physics.Ra", cfg%Ra, 1.0e4_dp)
     ! Appel de sous-programme modulaire
@@ -680,11 +731,11 @@ contains
 
     ! Terme source pour le mode LAPLACIAN
     call json_get_real(buf, "physics.source_term", cfg%source_term, 1.0_dp)
-    call json_get_real(buf, "physics.f", cfg%source_term, cfg%source_term)
-    call json_get_real(buf, "source_term", cfg%source_term, cfg%source_term)
-    call json_get_real(buf, "f", cfg%source_term, cfg%source_term)
-    call json_get_real(buf, "laplacian.source_term", cfg%source_term, cfg%source_term)
-    call json_get_real(buf, "laplacian.f", cfg%source_term, cfg%source_term)
+    def_r = cfg%source_term; call json_get_real(buf, "physics.f", cfg%source_term, def_r)
+    def_r = cfg%source_term; call json_get_real(buf, "source_term", cfg%source_term, def_r)
+    def_r = cfg%source_term; call json_get_real(buf, "f", cfg%source_term, def_r)
+    def_r = cfg%source_term; call json_get_real(buf, "laplacian.source_term", cfg%source_term, def_r)
+    def_r = cfg%source_term; call json_get_real(buf, "laplacian.f", cfg%source_term, def_r)
 
     ! Boundary conditions
     call parse_bc(buf, "boundary_conditions.left", cfg%bc_left)
@@ -894,6 +945,8 @@ contains
     else if (trim(str_val) == "LAPLACIAN_TEST") then
        ! Affectation et calcul numérique
        cfg%ic_type = IC_LAPLACIAN_TEST
+    else if (trim(str_val) == "SOD_SHOCK_TUBE" .or. trim(str_val) == "SOD") then
+       cfg%ic_type = IC_SOD_SHOCK_TUBE
     ! Branche conditionnelle alternative
     else if (trim(str_val) == "SINGLE_PHASE") then
        ! Affectation et calcul numérique
@@ -902,48 +955,56 @@ contains
 
     ! Appel de sous-programme modulaire
     call json_get_real(buf, "initial_condition.u", cfg%ic_u, 0.0_dp)
-    call json_get_real(buf, "initial_conditions.u", cfg%ic_u, cfg%ic_u)
+    def_r = cfg%ic_u; call json_get_real(buf, "initial_conditions.u", cfg%ic_u, def_r)
     call json_get_real(buf, "initial_condition.v", cfg%ic_v, 0.0_dp)
-    call json_get_real(buf, "initial_conditions.v", cfg%ic_v, cfg%ic_v)
+    def_r = cfg%ic_v; call json_get_real(buf, "initial_conditions.v", cfg%ic_v, def_r)
     call json_get_real(buf, "initial_condition.center_x", cfg%ic_center_x, 0.5_dp)
-    call json_get_real(buf, "initial_conditions.center_x", cfg%ic_center_x, cfg%ic_center_x)
+    def_r = cfg%ic_center_x; call json_get_real(buf, "initial_conditions.center_x", cfg%ic_center_x, def_r)
     call json_get_real(buf, "initial_condition.center_y", cfg%ic_center_y, 0.5_dp)
-    call json_get_real(buf, "initial_conditions.center_y", cfg%ic_center_y, cfg%ic_center_y)
+    def_r = cfg%ic_center_y; call json_get_real(buf, "initial_conditions.center_y", cfg%ic_center_y, def_r)
     call json_get_real(buf, "initial_condition.radius", cfg%ic_radius, 0.25_dp)
-    call json_get_real(buf, "initial_conditions.radius", cfg%ic_radius, cfg%ic_radius)
+    def_r = cfg%ic_radius; call json_get_real(buf, "initial_conditions.radius", cfg%ic_radius, def_r)
     call json_get_real(buf, "initial_condition.axis_a", cfg%ic_axis_a, 0.0_dp)
-    call json_get_real(buf, "initial_conditions.axis_a", cfg%ic_axis_a, cfg%ic_axis_a)
+    def_r = cfg%ic_axis_a; call json_get_real(buf, "initial_conditions.axis_a", cfg%ic_axis_a, def_r)
     call json_get_real(buf, "initial_condition.axis_b", cfg%ic_axis_b, 0.0_dp)
-    call json_get_real(buf, "initial_conditions.axis_b", cfg%ic_axis_b, cfg%ic_axis_b)
+    def_r = cfg%ic_axis_b; call json_get_real(buf, "initial_conditions.axis_b", cfg%ic_axis_b, def_r)
     if (cfg%ic_type == IC_RAYLEIGH_TAYLOR) then
        call json_get_real(buf, "initial_condition.pert_amp", cfg%ic_pert_amp, 0.05_dp)
     else
        call json_get_real(buf, "initial_condition.pert_amp", cfg%ic_pert_amp, 0.0_dp)
     end if
-    call json_get_real(buf, "initial_conditions.pert_amp", cfg%ic_pert_amp, cfg%ic_pert_amp)
+    def_r = cfg%ic_pert_amp; call json_get_real(buf, "initial_conditions.pert_amp", cfg%ic_pert_amp, def_r)
     call json_get_real(buf, "initial_condition.pert_k", cfg%ic_pert_k, 1.0_dp)
-    call json_get_real(buf, "initial_conditions.pert_k", cfg%ic_pert_k, cfg%ic_pert_k)
+    def_r = cfg%ic_pert_k; call json_get_real(buf, "initial_conditions.pert_k", cfg%ic_pert_k, def_r)
     if (cfg%ic_axis_a <= 0.0_dp .and. cfg%ic_pert_amp > 0.0_dp .and. cfg%ic_radius > 0.0_dp .and. &
         (cfg%ic_type == IC_BUBBLE .or. cfg%ic_type == IC_DROPLET)) then
        cfg%ic_axis_a = cfg%ic_radius * (1.0_dp + cfg%ic_pert_amp)
        cfg%ic_axis_b = cfg%ic_radius / (1.0_dp + cfg%ic_pert_amp)
     end if
     call json_get_real(buf, "initial_condition.box_x0", cfg%ic_box_x0, 0.0_dp)
-    call json_get_real(buf, "initial_conditions.box_x0", cfg%ic_box_x0, cfg%ic_box_x0)
+    def_r = cfg%ic_box_x0; call json_get_real(buf, "initial_conditions.box_x0", cfg%ic_box_x0, def_r)
     call json_get_real(buf, "initial_condition.box_y0", cfg%ic_box_y0, 0.0_dp)
-    call json_get_real(buf, "initial_conditions.box_y0", cfg%ic_box_y0, cfg%ic_box_y0)
+    def_r = cfg%ic_box_y0; call json_get_real(buf, "initial_conditions.box_y0", cfg%ic_box_y0, def_r)
     call json_get_real(buf, "initial_condition.box_x1", cfg%ic_box_x1, 0.5_dp)
-    call json_get_real(buf, "initial_conditions.box_x1", cfg%ic_box_x1, cfg%ic_box_x1)
+    def_r = cfg%ic_box_x1; call json_get_real(buf, "initial_conditions.box_x1", cfg%ic_box_x1, def_r)
     call json_get_real(buf, "initial_condition.box_y1", cfg%ic_box_y1, 0.5_dp)
-    call json_get_real(buf, "initial_conditions.box_y1", cfg%ic_box_y1, cfg%ic_box_y1)
+    def_r = cfg%ic_box_y1; call json_get_real(buf, "initial_conditions.box_y1", cfg%ic_box_y1, def_r)
     call json_get_real(buf, "initial_condition.thickness", cfg%ic_thickness, 0.0003_dp)
-    call json_get_real(buf, "initial_conditions.thickness", cfg%ic_thickness, cfg%ic_thickness)
+    def_r = cfg%ic_thickness; call json_get_real(buf, "initial_conditions.thickness", cfg%ic_thickness, def_r)
     call json_get_real(buf, "initial_condition.jet_width", cfg%ic_jet_width, 0.08_dp)
-    call json_get_real(buf, "initial_conditions.jet_width", cfg%ic_jet_width, cfg%ic_jet_width)
+    def_r = cfg%ic_jet_width; call json_get_real(buf, "initial_conditions.jet_width", cfg%ic_jet_width, def_r)
     call json_get_real(buf, "initial_condition.p_init", cfg%ic_p0, 0.0_dp)
-    call json_get_real(buf, "initial_condition.p0", cfg%ic_p0, cfg%ic_p0)
-    call json_get_real(buf, "initial_conditions.p_init", cfg%ic_p0, cfg%ic_p0)
-    call json_get_real(buf, "initial_conditions.p0", cfg%ic_p0, cfg%ic_p0)
+    def_r = cfg%ic_p0; call json_get_real(buf, "initial_condition.p0", cfg%ic_p0, def_r)
+    def_r = cfg%ic_p0; call json_get_real(buf, "initial_conditions.p_init", cfg%ic_p0, def_r)
+    def_r = cfg%ic_p0; call json_get_real(buf, "initial_conditions.p0", cfg%ic_p0, def_r)
+    def_r = cfg%ic_p0; call json_get_real(buf, "initial_condition.p_left", cfg%ic_p0, def_r)
+    def_r = cfg%ic_p0; call json_get_real(buf, "initial_conditions.p_left", cfg%ic_p0, def_r)
+    call json_get_real(buf, "initial_condition.p_right", cfg%ic_p_right, 0.0_dp)
+    def_r = cfg%ic_p_right; call json_get_real(buf, "initial_conditions.p_right", cfg%ic_p_right, def_r)
+    call json_get_real(buf, "initial_condition.T_left", cfg%ic_T_left, 0.0_dp)
+    def_r = cfg%ic_T_left; call json_get_real(buf, "initial_conditions.T_left", cfg%ic_T_left, def_r)
+    call json_get_real(buf, "initial_condition.T_right", cfg%ic_T_right, 0.0_dp)
+    def_r = cfg%ic_T_right; call json_get_real(buf, "initial_conditions.T_right", cfg%ic_T_right, def_r)
 
     ! Solver
     call json_get_string(buf, "solver.type", str_val, "AUGMENTED_LAGRANGIAN")
@@ -1022,16 +1083,23 @@ contains
     call json_get_int(buf, "solver.max_iter", cfg%max_iter, 300)
     ! Appel de sous-programme modulaire
     call json_get_real(buf, "solver.r_al", cfg%r_al, 100.0_dp)
-    call json_get_bool(buf, "solver.adaptative_al", cfg%adaptative_al, cfg%adaptative_al)
-    call json_get_bool(buf, "solver.adaptative_r", cfg%adaptative_al, cfg%adaptative_al)
-    call json_get_bool(buf, "solver.adaptative_r_al", cfg%adaptative_al, cfg%adaptative_al)
-    call json_get_real(buf, "solver.k_aal", cfg%k_aal, cfg%k_aal)
-    call json_get_real(buf, "solver.r_factor", cfg%k_aal, cfg%k_aal)
-    call json_get_real(buf, "solver.uzawa_tol", cfg%uzawa_tol, cfg%uzawa_tol)
-    call json_get_real(buf, "solver.l0_ref", cfg%l0_ref, cfg%l0_ref)
-    call json_get_real(buf, "solver.t0_ref", cfg%t0_ref, cfg%t0_ref)
-    call json_get_real(buf, "solver.u0_ref", cfg%u0_ref, cfg%u0_ref)
-    call json_get_real(buf, "solver.p0_ref", cfg%p0_ref, cfg%p0_ref)
+    def_b = cfg%adaptative_al; call json_get_bool(buf, "solver.adaptative_al", cfg%adaptative_al, def_b)
+    def_b = cfg%adaptative_al; call json_get_bool(buf, "solver.adaptative_r", cfg%adaptative_al, def_b)
+    def_b = cfg%adaptative_al; call json_get_bool(buf, "solver.adaptative_r_al", cfg%adaptative_al, def_b)
+    def_r = cfg%k_aal; call json_get_real(buf, "solver.k_aal", cfg%k_aal, def_r)
+    def_r = cfg%k_aal; call json_get_real(buf, "solver.r_factor", cfg%k_aal, def_r)
+    def_r = cfg%uzawa_tol; call json_get_real(buf, "solver.uzawa_tol", cfg%uzawa_tol, def_r)
+    def_r = cfg%l0_ref; call json_get_real(buf, "solver.l0_ref", cfg%l0_ref, def_r)
+    def_r = cfg%t0_ref; call json_get_real(buf, "solver.t0_ref", cfg%t0_ref, def_r)
+    def_r = cfg%u0_ref; call json_get_real(buf, "solver.u0_ref", cfg%u0_ref, def_r)
+    def_r = cfg%p0_ref; call json_get_real(buf, "solver.p0_ref", cfg%p0_ref, def_r)
+    call json_get_string(buf, "solver.aal_mode", str_val, "PHYSICAL")
+    if (trim(str_val) == "ALGEBRAIC" .or. trim(str_val) == "3AL") then
+       cfg%aal_mode = AAL_ALGEBRAIC
+    else
+       cfg%aal_mode = AAL_PHYSICAL
+    end if
+    call json_get_bool(buf, "solver.aal_projection_corrector", cfg%aal_projection_corrector, .false.)
     ! Appel de sous-programme modulaire
     call json_get_int(buf, "solver.uzawa_iter", cfg%uzawa_iter, 1)
     ! Appel de sous-programme modulaire
@@ -1049,17 +1117,42 @@ contains
        cfg%precond_type = PRECOND_ILU0
     else if (trim(str_val) == "BLOCK_TRIANGULAR" .or. trim(str_val) == "SCHUR" .or. &
              trim(str_val) == "BT_SBP" .or. trim(str_val) == "BT-SBP" .or. &
-             trim(str_val) == "BLOCK" .or. trim(str_val) == "BLOCK_PRECONDITIONER") then
+             trim(str_val) == "BLOCK" .or. trim(str_val) == "BLOCK_PRECONDITIONER" .or. &
+             trim(str_val) == "BLOCK_PRECOND") then
        cfg%precond_type = PRECOND_BLOCK_TRIANGULAR
+    else if (trim(str_val) == "BT_SBP_GMG" .or. trim(str_val) == "BT-SBP-GMG" .or. &
+             trim(str_val) == "BT_GMG" .or. trim(str_val) == "GMG") then
+       cfg%precond_type = PRECOND_BT_SBP_GMG
+    else if (trim(str_val) == "BT_PCD_GMG" .or. trim(str_val) == "BT-PCD-GMG" .or. &
+             trim(str_val) == "PCD_GMG") then
+       cfg%precond_type = PRECOND_BT_PCD_GMG
+    else if (trim(str_val) == "BT_PCD" .or. trim(str_val) == "BT-PCD" .or. &
+             trim(str_val) == "PCD") then
+       cfg%precond_type = PRECOND_BT_PCD
+    else if (trim(str_val) == "RB_SSOR" .or. trim(str_val) == "RB-SSOR" .or. &
+             trim(str_val) == "RB_GS" .or. trim(str_val) == "RB-GS") then
+       cfg%precond_type = PRECOND_RB_SSOR
     else if (trim(str_val) == "CUSTOM") then
        cfg%precond_type = PRECOND_CUSTOM
     else if (trim(str_val) == "NONE") then
        cfg%precond_type = PRECOND_NONE
     end if
+    def_b = cfg%mg_enabled;       call json_get_bool(buf, "solver.multigrid.enabled",       cfg%mg_enabled,       def_b)
+    def_b = cfg%mg_enabled;       call json_get_bool(buf, "multigrid.enabled",              cfg%mg_enabled,       def_b)
+    def_i = cfg%mg_max_levels;    call json_get_int(buf,  "solver.multigrid.max_levels",    cfg%mg_max_levels,    def_i)
+    def_i = cfg%mg_max_levels;    call json_get_int(buf,  "multigrid.max_levels",           cfg%mg_max_levels,    def_i)
+    def_i = cfg%mg_nu_pre;        call json_get_int(buf,  "solver.multigrid.nu_pre",        cfg%mg_nu_pre,        def_i)
+    def_i = cfg%mg_nu_pre;        call json_get_int(buf,  "multigrid.nu_pre",               cfg%mg_nu_pre,        def_i)
+    def_i = cfg%mg_nu_post;       call json_get_int(buf,  "solver.multigrid.nu_post",       cfg%mg_nu_post,       def_i)
+    def_i = cfg%mg_nu_post;       call json_get_int(buf,  "multigrid.nu_post",              cfg%mg_nu_post,       def_i)
+    def_i = cfg%mg_coarse_sweeps; call json_get_int(buf,  "solver.multigrid.coarse_sweeps", cfg%mg_coarse_sweeps, def_i)
+    def_i = cfg%mg_coarse_sweeps; call json_get_int(buf,  "multigrid.coarse_sweeps",        cfg%mg_coarse_sweeps, def_i)
+    def_r = cfg%mg_omega;         call json_get_real(buf, "solver.multigrid.omega",         cfg%mg_omega,         def_r)
+    def_r = cfg%mg_omega;         call json_get_real(buf, "multigrid.omega",                cfg%mg_omega,         def_r)
     ! Appel de sous-programme modulaire
-    call json_get_real(buf, "steady_state_tol", cfg%steady_state_tol, cfg%steady_state_tol)
+    def_r = cfg%steady_state_tol; call json_get_real(buf, "steady_state_tol", cfg%steady_state_tol, def_r)
     ! Appel de sous-programme modulaire
-    call json_get_real(buf, "solver.steady_state_tol", cfg%steady_state_tol, cfg%steady_state_tol)
+    def_r = cfg%steady_state_tol; call json_get_real(buf, "solver.steady_state_tol", cfg%steady_state_tol, def_r)
 
     ! VOF parameters
     call json_get_string(buf, "vof.advection_method", cfg%advection_method, "WEYMOUTH_YUE")
@@ -1071,20 +1164,22 @@ contains
     call json_get_real(buf, "vof.cfl_vof", cfg%cfl_vof, 0.5_dp)
 
     ! Paramètres des marqueurs lagrangiens non connectés et interpolation CVI
-    call json_get_bool(buf, "vof.use_markers", cfg%use_markers, cfg%use_markers)
-    call json_get_bool(buf, "markers.enabled", cfg%use_markers, cfg%use_markers)
-    call json_get_int(buf, "vof.markers_per_cell", cfg%markers_per_cell, cfg%markers_per_cell)
-    call json_get_int(buf, "markers.markers_per_cell", cfg%markers_per_cell, cfg%markers_per_cell)
-    call json_get_string(buf, "vof.marker_advection_scheme", cfg%marker_advection_scheme, cfg%marker_advection_scheme)
-    call json_get_string(buf, "markers.advection_scheme", cfg%marker_advection_scheme, cfg%marker_advection_scheme)
-    call json_get_bool(buf, "vof.marker_curvature", cfg%marker_curvature, cfg%marker_curvature)
-    call json_get_bool(buf, "markers.use_marker_curvature", cfg%marker_curvature, cfg%marker_curvature)
-    call json_get_bool(buf, "vof.marker_normals_plic", cfg%marker_normals_plic, cfg%marker_normals_plic)
-    call json_get_bool(buf, "markers.use_marker_normals_plic", cfg%marker_normals_plic, cfg%marker_normals_plic)
-    call json_get_int(buf, "vof.marker_max_per_cell", cfg%marker_max_per_cell, cfg%marker_max_per_cell)
-    call json_get_int(buf, "markers.max_per_cell", cfg%marker_max_per_cell, cfg%marker_max_per_cell)
-    call json_get_bool(buf, "vof.write_markers_vtk", cfg%write_markers_vtk, cfg%write_markers_vtk)
-    call json_get_bool(buf, "markers.write_vtk", cfg%write_markers_vtk, cfg%write_markers_vtk)
+    def_b = cfg%use_markers; call json_get_bool(buf, "vof.use_markers", cfg%use_markers, def_b)
+    def_b = cfg%use_markers; call json_get_bool(buf, "markers.enabled", cfg%use_markers, def_b)
+    def_i = cfg%markers_per_cell; call json_get_int(buf, "vof.markers_per_cell", cfg%markers_per_cell, def_i)
+    def_i = cfg%markers_per_cell; call json_get_int(buf, "markers.markers_per_cell", cfg%markers_per_cell, def_i)
+    def_s = cfg%marker_advection_scheme
+    call json_get_string(buf, "vof.marker_advection_scheme", cfg%marker_advection_scheme, trim(def_s))
+    def_s = cfg%marker_advection_scheme
+    call json_get_string(buf, "markers.advection_scheme", cfg%marker_advection_scheme, trim(def_s))
+    def_b = cfg%marker_curvature; call json_get_bool(buf, "vof.marker_curvature", cfg%marker_curvature, def_b)
+    def_b = cfg%marker_curvature; call json_get_bool(buf, "markers.use_marker_curvature", cfg%marker_curvature, def_b)
+    def_b = cfg%marker_normals_plic; call json_get_bool(buf, "vof.marker_normals_plic", cfg%marker_normals_plic, def_b)
+    def_b = cfg%marker_normals_plic; call json_get_bool(buf, "markers.use_marker_normals_plic", cfg%marker_normals_plic, def_b)
+    def_i = cfg%marker_max_per_cell; call json_get_int(buf, "vof.marker_max_per_cell", cfg%marker_max_per_cell, def_i)
+    def_i = cfg%marker_max_per_cell; call json_get_int(buf, "markers.max_per_cell", cfg%marker_max_per_cell, def_i)
+    def_b = cfg%write_markers_vtk; call json_get_bool(buf, "vof.write_markers_vtk", cfg%write_markers_vtk, def_b)
+    def_b = cfg%write_markers_vtk; call json_get_bool(buf, "markers.write_vtk", cfg%write_markers_vtk, def_b)
 
     ! Cohérence stricte : le schéma algébrique TVD ne s'accompagne d'aucune reconstruction géométrique,
     ! tandis que les schémas géométriques (WEYMOUTH_YUE, CIAM) n'utilisent pas de limiteur TVD.
@@ -1103,7 +1198,7 @@ contains
     ! Output
     call json_get_string(buf, "output.output_dir", cfg%output_dir, "output")
     ! Appel de sous-programme modulaire
-    call json_get_string(buf, "output.directory", cfg%output_dir, cfg%output_dir)
+    def_s = cfg%output_dir; call json_get_string(buf, "output.directory", cfg%output_dir, trim(def_s))
     ! Appel de sous-programme modulaire
     call json_get_int(buf, "output.vtk_interval", cfg%vtk_interval, 50)
     ! Appel de sous-programme modulaire
@@ -1112,25 +1207,35 @@ contains
     call json_get_bool(buf, "output.write_csv_history", cfg%write_csv, .true.)
 
     ! Transport scalaire VSM-CVI et benchmark rotation solide (Palier P1)
-    call json_get_bool(buf,   "vsm.enabled",             cfg%vsm%enabled,             cfg%vsm%enabled)
-    call json_get_int(buf,    "vsm.ppdpc",               cfg%vsm%ppdpc,               cfg%vsm%ppdpc)
-    call json_get_string(buf, "vsm.advection_scheme",    cfg%vsm%advection_scheme,    cfg%vsm%advection_scheme)
-    call json_get_string(buf, "vsm.time_splitting",      cfg%vsm%time_splitting,      cfg%vsm%time_splitting)
-    call json_get_string(buf, "vsm.diffusion_time",      cfg%vsm%diffusion_time,      cfg%vsm%diffusion_time)
-    call json_get_string(buf, "vsm.reseeding_mode",      cfg%vsm%reseeding_mode,      cfg%vsm%reseeding_mode)
-    call json_get_int(buf,    "vsm.max_per_quadrant",    cfg%vsm%max_per_quadrant,    cfg%vsm%max_per_quadrant)
-    call json_get_bool(buf,   "vsm.write_particles_vtk", cfg%vsm%write_particles_vtk, cfg%vsm%write_particles_vtk)
+    def_b = cfg%vsm%enabled; call json_get_bool(buf,   "vsm.enabled",             cfg%vsm%enabled,             def_b)
+    def_i = cfg%vsm%ppdpc; call json_get_int(buf,    "vsm.ppdpc",               cfg%vsm%ppdpc,               def_i)
+    def_s = cfg%vsm%advection_scheme; call json_get_string(buf, "vsm.advection_scheme",    cfg%vsm%advection_scheme,    trim(def_s))
+    def_s = cfg%vsm%time_splitting; call json_get_string(buf, "vsm.time_splitting",      cfg%vsm%time_splitting,      trim(def_s))
+    def_s = cfg%vsm%diffusion_time; call json_get_string(buf, "vsm.diffusion_time",      cfg%vsm%diffusion_time,      trim(def_s))
+    def_s = cfg%vsm%reseeding_mode; call json_get_string(buf, "vsm.reseeding_mode",      cfg%vsm%reseeding_mode,      trim(def_s))
+    def_i = cfg%vsm%max_per_quadrant; call json_get_int(buf,    "vsm.max_per_quadrant",    cfg%vsm%max_per_quadrant,    def_i)
+    def_b = cfg%vsm%write_particles_vtk; call json_get_bool(buf,   "vsm.write_particles_vtk", cfg%vsm%write_particles_vtk, def_b)
 
-    call json_get_real(buf,   "scalar_rotation.omega",         cfg%scalar_rotation%omega,         cfg%scalar_rotation%omega)
-    call json_get_real(buf,   "scalar_rotation.rot_center_x",  cfg%scalar_rotation%rot_center_x,  cfg%scalar_rotation%rot_center_x)
-    call json_get_real(buf,   "scalar_rotation.rot_center_y",  cfg%scalar_rotation%rot_center_y,  cfg%scalar_rotation%rot_center_y)
-    call json_get_real(buf,   "scalar_rotation.peak_center_x", cfg%scalar_rotation%peak_center_x, cfg%scalar_rotation%peak_center_x)
-    call json_get_real(buf,   "scalar_rotation.peak_center_y", cfg%scalar_rotation%peak_center_y, cfg%scalar_rotation%peak_center_y)
-    call json_get_real(buf,   "scalar_rotation.peak_radius",   cfg%scalar_rotation%peak_radius,   cfg%scalar_rotation%peak_radius)
-    call json_get_real(buf,   "scalar_rotation.diffusivity",   cfg%scalar_rotation%diffusivity,   cfg%scalar_rotation%diffusivity)
-    call json_get_real(buf,   "scalar_rotation.dom_radius",    cfg%scalar_rotation%dom_radius,    cfg%scalar_rotation%dom_radius)
-    call json_get_int(buf,    "scalar_rotation.bessel_modes",  cfg%scalar_rotation%bessel_modes,  cfg%scalar_rotation%bessel_modes)
-    call json_get_string(buf, "scalar_rotation.scheme",        cfg%scalar_rotation%scheme,        cfg%scalar_rotation%scheme)
+    def_r = cfg%scalar_rotation%omega
+    call json_get_real(buf,   "scalar_rotation.omega",         cfg%scalar_rotation%omega,         def_r)
+    def_r = cfg%scalar_rotation%rot_center_x
+    call json_get_real(buf,   "scalar_rotation.rot_center_x",  cfg%scalar_rotation%rot_center_x,  def_r)
+    def_r = cfg%scalar_rotation%rot_center_y
+    call json_get_real(buf,   "scalar_rotation.rot_center_y",  cfg%scalar_rotation%rot_center_y,  def_r)
+    def_r = cfg%scalar_rotation%peak_center_x
+    call json_get_real(buf,   "scalar_rotation.peak_center_x", cfg%scalar_rotation%peak_center_x, def_r)
+    def_r = cfg%scalar_rotation%peak_center_y
+    call json_get_real(buf,   "scalar_rotation.peak_center_y", cfg%scalar_rotation%peak_center_y, def_r)
+    def_r = cfg%scalar_rotation%peak_radius
+    call json_get_real(buf,   "scalar_rotation.peak_radius",   cfg%scalar_rotation%peak_radius,   def_r)
+    def_r = cfg%scalar_rotation%diffusivity
+    call json_get_real(buf,   "scalar_rotation.diffusivity",   cfg%scalar_rotation%diffusivity,   def_r)
+    def_r = cfg%scalar_rotation%dom_radius
+    call json_get_real(buf,   "scalar_rotation.dom_radius",    cfg%scalar_rotation%dom_radius,    def_r)
+    def_i = cfg%scalar_rotation%bessel_modes
+    call json_get_int(buf,    "scalar_rotation.bessel_modes",  cfg%scalar_rotation%bessel_modes,  def_i)
+    def_s = cfg%scalar_rotation%scheme
+    call json_get_string(buf, "scalar_rotation.scheme",        cfg%scalar_rotation%scheme,        trim(def_s))
 
     ! Transport scalaire couplé (Palier P2)
     call json_get_bool(buf,   "scalar_transport.enabled",                cfg%scalar_transport%enabled,                .false.)

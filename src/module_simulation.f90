@@ -125,6 +125,7 @@ contains
     ! Déclaration des variables pour l'amorce de jet visqueux (Cas 3.3 Fluids 2021)
     real(dp) :: x_c_vj, half_w_vj, stub_h_vj, v_in_vj
     real(dp) :: p_init_val, T_init_val, c_frac, e1, e2, uc_e, vc_e, gam_e, cv_e, covol_e
+    real(dp) :: x_split_sod, p_l_sod, p_r_sod, t_l_sod, t_r_sod, x_sod
 
     ! Affectation et calcul numérique
     success = .false.
@@ -161,13 +162,37 @@ contains
     call this%fields%allocate(this%mesh)
 
     if (this%config%compressible) then
-       p_init_val = merge(this%config%ic_p0, 1.01325e5_dp, this%config%ic_p0 > 0.0_dp)
-       T_init_val = merge(this%config%T_ref, 300.0_dp, this%config%T_ref > 0.0_dp)
-       this%fields%p = p_init_val
-       this%fields%p_old = p_init_val
-       this%fields%T = T_init_val
-       this%fields%T_old = T_init_val
-       this%fields%T_nm1 = T_init_val
+       if (this%config%ic_type == IC_SOD_SHOCK_TUBE) then
+          x_split_sod = merge(this%config%ic_center_x, 0.5_dp * this%mesh%lx, this%config%ic_center_x > 0.0_dp)
+          p_l_sod = merge(this%config%ic_p0, 1.0_dp, this%config%ic_p0 > 0.0_dp)
+          p_r_sod = merge(this%config%ic_p_right, 0.1_dp, this%config%ic_p_right > 0.0_dp)
+          t_l_sod = merge(this%config%ic_T_left, merge(this%config%T_ref, 1.0_dp, this%config%T_ref > 0.0_dp), &
+                          this%config%ic_T_left > 0.0_dp)
+          t_r_sod = merge(this%config%ic_T_right, 0.8_dp, this%config%ic_T_right > 0.0_dp)
+          do j = 0, this%mesh%ny_local + 1
+             do i = 0, this%mesh%nx_local + 1
+                x_sod = x_center(this%mesh, i)
+                if (x_sod <= x_split_sod) then
+                   this%fields%p(i, j) = p_l_sod
+                   this%fields%T(i, j) = t_l_sod
+                else
+                   this%fields%p(i, j) = p_r_sod
+                   this%fields%T(i, j) = t_r_sod
+                end if
+             end do
+          end do
+          this%fields%p_old = this%fields%p
+          this%fields%T_old = this%fields%T
+          this%fields%T_nm1 = this%fields%T
+       else
+          p_init_val = merge(this%config%ic_p0, 1.01325e5_dp, this%config%ic_p0 > 0.0_dp)
+          T_init_val = merge(this%config%T_ref, 300.0_dp, this%config%T_ref > 0.0_dp)
+          this%fields%p = p_init_val
+          this%fields%p_old = p_init_val
+          this%fields%T = T_init_val
+          this%fields%T_old = T_init_val
+          this%fields%T_nm1 = T_init_val
+       end if
     end if
 
     ! 4. Initialisation du module d'interface VOF et des conditions initiales
@@ -366,7 +391,8 @@ contains
           if (y_val <= this%config%ic_box_y1) then
              u_val = this%config%bc_bottom%v
           else
-             u_val = this%config%bc_bottom%v * max(0.0_dp, (this%mesh%ly - y_val) / max(1.0e-12_dp, this%mesh%ly - this%config%ic_box_y1))
+             u_val = this%config%bc_bottom%v * max(0.0_dp, &
+                     (this%mesh%ly - y_val) / max(1.0e-12_dp, this%mesh%ly - this%config%ic_box_y1))
           end if
           this%fields%v(1:this%mesh%nx_local, j) = u_val
        end do
@@ -375,7 +401,7 @@ contains
     end if
 
     ! Initialisation du champ thermique et énergie totale si activés
-    if (this%config%enable_energy .and. &
+    if (this%config%enable_energy .and. this%config%ic_type /= IC_SOD_SHOCK_TUBE .and. &
         (.not. this%config%compressible .or. abs(this%config%bc_left%T) > 1.0e-12_dp .or. &
          abs(this%config%bc_right%T) > 1.0e-12_dp)) then
        ! Boucle spatiale sur les cellules locales selon l'axe vertical Y (ordonnées)
@@ -565,11 +591,15 @@ contains
                   else if (trim(this%config%sediment%ic_type) == "LOCK_EXCHANGE_LEFT") then
                      x_split = merge(this%config%sediment%ic_x1, 0.5_dp * this%mesh%lx, this%config%sediment%ic_x1 > 0.0_dp)
                      y_top   = merge(this%config%sediment%ic_y1, this%mesh%ly, this%config%sediment%ic_y1 > 0.0_dp)
-                     if (x_c <= x_split .and. y_c >= this%config%sediment%ic_y0 .and. y_c <= y_top) s0_val = this%config%sediment%ic_value
+                     if (x_c <= x_split .and. y_c >= this%config%sediment%ic_y0 .and. y_c <= y_top) then
+                        s0_val = this%config%sediment%ic_value
+                     end if
                   else if (trim(this%config%sediment%ic_type) == "LOCK_EXCHANGE_RIGHT") then
                      x_split = merge(this%config%sediment%ic_x0, 0.5_dp * this%mesh%lx, this%config%sediment%ic_x0 > 0.0_dp)
                      y_top   = merge(this%config%sediment%ic_y1, this%mesh%ly, this%config%sediment%ic_y1 > 0.0_dp)
-                     if (x_c >= x_split .and. y_c >= this%config%sediment%ic_y0 .and. y_c <= y_top) s0_val = this%config%sediment%ic_value
+                     if (x_c >= x_split .and. y_c >= this%config%sediment%ic_y0 .and. y_c <= y_top) then
+                        s0_val = this%config%sediment%ic_value
+                     end if
                   else if (trim(this%config%sediment%ic_type) == "ROUSE_INIT") then
                      g_eff = max(1.0e-12_dp, this%config%sediment%diffusivity)
                      s0_val = this%config%sediment%ic_value * exp(-max(0.0_dp, this%config%sediment%w_s0) * y_c / g_eff)
@@ -971,6 +1001,14 @@ contains
                 end if
              end if
           end do
+          ! Étape 3 optionnelle (Vincent et al. 2004 §2.2) : projection correctrice post-Uzawa
+          if ((this%config%solver_type == SOLVER_AUGMENTED_LAGRANGIAN .or. &
+               this%config%solver_type == SOLVER_AAL .or. &
+               this%config%solver_type == SOLVER_CAAL) .and. &
+              this%config%aal_projection_corrector .and. (.not. this%config%compressible)) then
+             call this%solve_standard_projection(dt, iters)
+             total_iters = total_iters + iters
+          end if
        end if
 
        ! 7.2 Résolution de l'énergie (totale si compressible non-isotherme, thermique si Boussinesq)
@@ -1157,7 +1195,8 @@ contains
        end if
 
        ! Export des fichiers VTK
-       if (mod(step, this%config%vtk_interval) == 0 .or. t >= this%config%t_final - 1.0e-10_dp * (abs(this%config%t_final) + 1.0_dp)) then
+       if (mod(step, this%config%vtk_interval) == 0 .or. &
+           t >= this%config%t_final - 1.0e-10_dp * (abs(this%config%t_final) + 1.0_dp)) then
           ! Appel de sous-programme modulaire
           call this%vtk_writer%write_step(this%mesh, this%fields, step, t)
           if (this%config%use_markers .and. this%config%write_markers_vtk) then
@@ -1173,7 +1212,8 @@ contains
               (trim(this%config%sediment%scheme) == "VSM_CVI" .or. &
                trim(this%config%sediment%scheme) == "VSM_BILINEAR" .or. &
                this%config%vsm%enabled)) then
-             call vsm_write_vtk(this%sediment_vsm_solver, this%mesh, this%config%output_dir, trim(this%config%case_name) // "_sed", step)
+             call vsm_write_vtk(this%sediment_vsm_solver, this%mesh, this%config%output_dir, &
+                                trim(this%config%case_name) // "_sed", step)
           end if
        end if
     end do
@@ -1335,7 +1375,8 @@ contains
     do i = 1, nx
        x_val = x_center(this%mesh, i)
        write(f_unit, '(ES14.6,A,ES14.6,A,ES14.6,A,ES14.6)') &
-            x_val, ",", (p_c(i, j_mid) - p_out), ",", Gx_theo * (lx - x_val), ",", abs((p_c(i, j_mid) - p_out) - Gx_theo * (lx - x_val))
+            x_val, ",", (p_c(i, j_mid) - p_out), ",", Gx_theo * (lx - x_val), ",", &
+            abs((p_c(i, j_mid) - p_out) - Gx_theo * (lx - x_val))
     end do
     close(f_unit)
 
@@ -1509,7 +1550,7 @@ contains
     file_path = trim(this%config%output_dir) // "/poiseuille_unsteady_error.csv"
     open(newunit=f_unit, file=trim(file_path), status='replace', action='write')
     write(f_unit, '(A)') "nx,ny,dx,dy,dt,t_final,iters,err_l1,err_l2,err_linf,u_max_num,u_max_exact,cpu_time"
-    write(f_unit, '(I0,",",I0,",",ES14.6,",",ES14.6,",",ES14.6,",",ES14.6,",",I0,",",ES14.6,",",ES14.6,",",ES14.6,",",ES14.6,",",ES14.6,",",F10.4)') &
+    write(f_unit, '(I0,",",I0,",",4(ES14.6,","),I0,",",5(ES14.6,","),F10.4)') &
          nx, ny, dx, dy, this%config%dt, t_val, total_step, err_l1, err_l2, max_err_linf, max_u_num, max_u_exact, elapsed_cpu
     close(f_unit)
 
@@ -1673,7 +1714,8 @@ contains
     ! Sélection et exécution du solveur linéaire
     use_direct = (this%config%linear_solver == LINEAR_DIRECT)
     use_bicgstab2 = (this%config%linear_solver == LINEAR_BICGSTAB2 .or. &
-                    (this%config%solver_type == SOLVER_MONOLITHIC .and. .not. use_direct .and. this%config%linear_solver /= LINEAR_CG))
+                    (this%config%solver_type == SOLVER_MONOLITHIC .and. .not. use_direct .and. &
+                     this%config%linear_solver /= LINEAR_CG))
 
     max_it = this%config%max_iter
     if (max_it <= 0) max_it = 5000
@@ -2863,9 +2905,10 @@ contains
        ! Ouverture en écriture du fichier récapitulatif
        open(newunit=err_unit, file=trim(err_file), status="replace", action="write")
        ! Écriture de l'en-tête CSV avec l'ensemble des métadonnées
-       write(err_unit, '(A)') "nx,ny,dt,T,advection,reconstruction,limiter,err_l1,err_l2,err_linf,mass_init,mass_final,mass_conservation"
+       write(err_unit, '(A)') &
+         "nx,ny,dt,T,advection,reconstruction,limiter,err_l1,err_l2,err_linf,mass_init,mass_final,mass_conservation"
        ! Écriture formatée des valeurs numériques
-       write(err_unit, '(I0,",",I0,",",ES14.6,",",ES14.6,",",A,",",A,",",A,",",ES14.6,",",ES14.6,",",ES14.6,",",ES14.6,",",ES14.6,",",ES14.6)') &
+       write(err_unit, '(I0,",",I0,",",2(ES14.6,","),3(A,","),5(ES14.6,","),ES14.6)') &
          nx, ny, dt, T_period, &
          trim(this%config%advection_method), trim(this%config%reconstruction_method), trim(this%config%tvd_limiter), &
          err_l1, err_l2, err_linf, global_mass_init, global_mass_final, mass_conservation
@@ -3965,7 +4008,8 @@ contains
        if (io_stat == 0) then
           if (init_header) then
              write(u_csv, '(A)', advance='no') &
-               "step,t,mass_suspended,mass_deposited,mass_total,mass_air_leak,mass_solid_leak,S_min,S_max,front_x,xc_susp,zc_susp,ep_pot,ep_kin,particles"
+               "step,t,mass_suspended,mass_deposited,mass_total,mass_air_leak,mass_solid_leak," // &
+               "S_min,S_max,front_x,xc_susp,zc_susp,ep_pot,ep_kin,particles"
              do s = 1, n_stn
                 write(u_csv, '(A,I0)', advance='no') ",c_station_", s
              end do

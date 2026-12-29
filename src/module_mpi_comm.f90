@@ -19,6 +19,7 @@ module module_mpi_comm
   public :: exchange_tvd_vel_second_ring
   public :: apply_boundary_conditions, apply_thermal_boundary_conditions
   public :: global_max, global_min, global_sum, global_norm2, global_dot_product
+  public :: global_all_logical
 
 contains
 
@@ -863,6 +864,23 @@ contains
     ! Affectation et calcul numérique
     global_sum = global_sum_val(local_val, mesh%comm)
   end function global_sum
+
+  !-----------------------------------------------------------------------------
+  ! Réduction logique globale (ET sur tous les rangs MPI)
+  !-----------------------------------------------------------------------------
+  logical function global_all_logical(mesh, local_val)
+    type(mesh_2d_t), intent(in) :: mesh
+    logical,         intent(in) :: local_val
+    real(dp) :: r_loc, r_glob
+    integer  :: ierr
+    if (mesh%size <= 1) then
+      global_all_logical = local_val
+      return
+    end if
+    r_loc = merge(1.0_dp, 0.0_dp, local_val)
+    call MPI_Allreduce(r_loc, r_glob, 1, MPI_DOUBLE_PRECISION, MPI_MIN, mesh%comm, ierr)
+    global_all_logical = (r_glob > 0.5_dp)
+  end function global_all_logical
 
   ! Déclaration de variable locale / paramètre de calcul
   real(dp) function global_dot_product(mesh, x, y, n)
